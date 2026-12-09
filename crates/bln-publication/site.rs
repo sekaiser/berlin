@@ -204,304 +204,407 @@ fn previous_routes(
         })
         .collect()
 }
-impl SiteAssembly {
-    pub fn resolve(
-        spec: &SiteSpec,
-        catalog: PublicationCatalog,
+fn validate_site_scope(spec: &SiteSpec, catalog: &PublicationCatalog) -> Result<()> {
+    validate_query_evidence(&spec.queries, catalog)?;
+    if spec.id.0.trim().is_empty() || spec.id.0.chars().any(char::is_control) {
+        return Err(fail(Code::InvalidIdentifier, "site requires a stable ID"));
+    }
+    let limits = catalog.limits();
+    let string_limit = limits.string_bytes;
+    if spec.title.trim().is_empty()
+        || spec.title.len().max(spec.id.0.len()) > string_limit
+        || spec.entries.len() > limits.occurrences
+    {
+        return Err(fail(
+            Code::ResourceLimit,
+            "site title, identity or entry count exceeded",
+        ));
+    }
+    check_query_work(spec, catalog)
+}
+
+fn check_query_work(spec: &SiteSpec, catalog: &PublicationCatalog) -> Result<()> {
+    let query_count = 1 + spec
+        .entries
+        .iter()
+        .filter(|entry| !matches!(entry, SiteEntrySpec::Composed { .. }))
+        .count();
+    if query_count
+        .checked_mul(catalog.len().max(1))
+        .is_none_or(|work| work > catalog.options().resource_limits.query_work)
+    {
+        return Err(fail(
+            Code::ResourceLimit,
+            "cumulative site query work exceeded",
+        ));
+    }
+    Ok(())
+}
+
+fn site_property_bytes(spec: &SiteSpec, catalog: &PublicationCatalog) -> Result<usize> {
+    let limits = catalog.limits();
+    let mut total = spec.id.0.len().saturating_add(spec.title.len());
+    for entry in &spec.entries {
+        let bytes = entry_property_bytes(entry, catalog)?;
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| fail(Code::ResourceLimit, "site property size overflow"))?;
+        if total > limits.property_bytes {
+            return Err(fail(
+                Code::ResourceLimit,
+                "cumulative site property byte limit exceeded",
+            ));
+        }
+    }
+    Ok(total)
+}
+
+fn entry_property_bytes(entry: &SiteEntrySpec, catalog: &PublicationCatalog) -> Result<usize> {
+    match entry {
+        SiteEntrySpec::Composed { key, route, view } => {
+            composed_page_bytes(key, route, view, catalog.limits())
+        }
+        SiteEntrySpec::LocalDocuments { selection, prefix } => {
+            validate_site_route(prefix)?;
+            selection_bytes(selection, catalog)
+        }
+        SiteEntrySpec::TagPages { selection }
+        | SiteEntrySpec::Search { selection }
+        | SiteEntrySpec::Redirects { selection } => selection_bytes(selection, catalog),
+    }
+}
+
+fn selection_bytes(selection: &ResourceQuery, catalog: &PublicationCatalog) -> Result<usize> {
+    Ok(crate::canonical_bytes(&selection.normalized(catalog)?)?.len())
+}
+
+fn composed_page_bytes(
+    key: &str,
+    route: &str,
+    view: &PublicationSpec,
+    limits: &PublicationLimits,
+) -> Result<usize> {
+    if key.len() > limits.string_bytes {
+        return Err(fail(
+            Code::ResourceLimit,
+            "site page key byte limit exceeded",
+        ));
+    }
+    validate_site_route(route)?;
+    view.occurrences(limits)?;
+    Ok(view
+        .root
+        .measure(limits)?
+        .1
+        .saturating_add(key.len())
+        .saturating_add(route.len())
+        .saturating_add(view.metadata.id.0.len())
+        .saturating_add(view.metadata.title.len())
+        .saturating_add(view.metadata.description.as_ref().map_or(0, String::len)))
+}
+
+struct RoutePlan<'a> {
+    catalog: &'a PublicationCatalog,
+    routes: BTreeMap<String, SiteRoute>,
+    folded_routes: BTreeSet<String>,
+    page_keys: BTreeSet<String>,
+    document_routes: BTreeMap<ResourceId, String>,
+    placements: usize,
+    generated_references: usize,
+    selected: Vec<(String, String)>,
+}
+
+impl<'a> RoutePlan<'a> {
+    fn new(catalog: &'a PublicationCatalog) -> Self {
+        Self {
+            catalog,
+            routes: BTreeMap::new(),
+            folded_routes: BTreeSet::new(),
+            page_keys: BTreeSet::new(),
+            document_routes: BTreeMap::new(),
+            placements: 0,
+            generated_references: 0,
+            selected: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, route: String, value: SiteRoute) -> Result<()> {
+        insert(
+            &mut self.routes,
+            &mut self.folded_routes,
+            route,
+            value,
+            self.catalog.limits().occurrences,
+        )
+    }
+
+    fn resolve_source_pages(
+        &mut self,
+        spec: &mut SiteSpec,
+        source_ids: &BTreeSet<ResourceId>,
         registry: &ComponentRegistry,
-    ) -> Result<Self> {
-        let limits = catalog.limits();
-        validate_query_evidence(&spec.queries, &catalog)?;
-        if spec.id.0.trim().is_empty() || spec.id.0.chars().any(char::is_control) {
-            return Err(fail(Code::InvalidIdentifier, "site requires a stable ID"));
-        }
-        if spec.title.trim().is_empty()
-            || spec.title.len() > limits.string_bytes
-            || spec.id.0.len() > limits.string_bytes
-            || spec.entries.len() > limits.occurrences
-        {
-            return Err(fail(
-                Code::ResourceLimit,
-                "site title, identity or entry count exceeded",
-            ));
-        }
-        let query_count = 1usize
-            + spec
-                .entries
-                .iter()
-                .filter(|e| !matches!(e, SiteEntrySpec::Composed { .. }))
-                .count();
-        if query_count
-            .checked_mul(catalog.len().max(1))
-            .is_none_or(|n| n > catalog.options().resource_limits.query_work)
-        {
-            return Err(fail(
-                Code::ResourceLimit,
-                "cumulative site query work exceeded",
-            ));
-        }
-        let scope = catalog.select(&spec.source_scope)?;
-        scope.local_documents()?;
-        let source_ids = scope.ids().iter().cloned().collect::<BTreeSet<_>>();
-        let mut property_bytes = spec.id.0.len().saturating_add(spec.title.len());
-        for entry in &spec.entries {
-            let bytes = if let SiteEntrySpec::Composed { key, route, view } = entry {
-                if key.len() > limits.string_bytes {
-                    return Err(fail(
-                        Code::ResourceLimit,
-                        "site page key byte limit exceeded",
-                    ));
-                }
-                validate_site_route(route)?;
-                view.occurrences(limits)?;
-                view.root
-                    .measure(limits)?
-                    .1
-                    .saturating_add(key.len())
-                    .saturating_add(route.len())
-                    .saturating_add(view.metadata.id.0.len())
-                    .saturating_add(view.metadata.title.len())
-                    .saturating_add(view.metadata.description.as_ref().map_or(0, String::len))
-            } else {
-                let selection = match entry {
-                    SiteEntrySpec::LocalDocuments { selection, prefix } => {
-                        validate_site_route(prefix)?;
-                        selection
-                    }
-                    SiteEntrySpec::TagPages { selection }
-                    | SiteEntrySpec::Search { selection }
-                    | SiteEntrySpec::Redirects { selection } => selection,
-                    _ => unreachable!(),
-                };
-                crate::canonical_bytes(&selection.normalized(&catalog)?)?.len()
-            };
-            property_bytes = property_bytes
-                .checked_add(bytes)
-                .ok_or_else(|| fail(Code::ResourceLimit, "site property size overflow"))?;
-            if property_bytes > limits.property_bytes {
-                return Err(fail(
-                    Code::ResourceLimit,
-                    "cumulative site property byte limit exceeded",
-                ));
-            }
-        }
-        let mut spec = spec.clone();
-        spec.source_scope = scope.query().clone();
-        let mut routes = BTreeMap::new();
-        let mut folded = BTreeSet::new();
-        let mut keys = BTreeSet::new();
-        let mut document_routes = BTreeMap::new();
-        let mut retained = 0usize;
-        let mut selected = Vec::new();
-        // Resolve all source-page routes first, independent of declaration order.
-        let mut generated_references = 0usize;
+    ) -> Result<()> {
+        // Source-page routes are available to generated pages regardless of declaration order.
         for entry in &mut spec.entries {
             match entry {
                 SiteEntrySpec::Composed { key, route, view } => {
-                    if key.is_empty()
-                        || key.len() > limits.string_bytes
-                        || !keys.insert(key.clone())
-                    {
-                        return Err(fail(
-                            Code::DuplicateOccurrenceKey,
-                            "site page keys must be bounded and unique",
-                        ));
-                    }
-                    if !route.ends_with(".html") {
-                        return Err(fail(
-                            Code::UnsafeUrl,
-                            "composed page route must end in .html",
-                        ));
-                    }
-                    let assembly = PublicationAssembly::resolve(view, catalog.clone(), registry)?;
-                    retained = retained
-                        .checked_add(assembly.placements().len())
-                        .ok_or_else(|| fail(Code::ResourceLimit, "site occurrence overflow"))?;
-                    if retained > limits.occurrences {
-                        return Err(fail(
-                            Code::ResourceLimit,
-                            "cumulative site occurrences exceeded",
-                        ));
-                    }
-                    *view = assembly.spec().clone();
-                    selected.push((key.clone(), assembly.composition_fingerprint().to_owned()));
-                    insert(
-                        &mut routes,
-                        &mut folded,
-                        route.clone(),
-                        SiteRoute::Composed {
-                            key: key.clone(),
-                            assembly: Arc::new(assembly),
-                        },
-                        limits.occurrences,
-                    )?;
+                    self.add_composed(key, route, view, registry)?
                 }
                 SiteEntrySpec::LocalDocuments { selection, prefix } => {
-                    let result = catalog.select(selection)?;
-                    record_selection(&mut spec.queries, &result, limits)?;
-                    result.local_documents()?;
-                    *selection = result.query().clone();
-                    for id in result.ids() {
-                        if !source_ids.contains(id) {
-                            return Err(fail(
-                                Code::InvalidSource,
-                                "document page is outside declared source scope",
-                            ));
-                        }
-                        let route = document_route(&catalog, id, prefix)?;
-                        insert(
-                            &mut routes,
-                            &mut folded,
-                            route.clone(),
-                            SiteRoute::Document {
-                                source: ResourceRef::new(id.clone()),
-                            },
-                            limits.occurrences,
-                        )?;
-                        if document_routes.insert(id.clone(), route).is_some() {
-                            return Err(fail(
-                                Code::OutputConflict,
-                                "local document has multiple source page routes",
-                            ));
-                        }
-                    }
+                    self.add_document_selection(selection, prefix, source_ids, &mut spec.queries)?;
                 }
                 _ => {}
             }
         }
-        // Links may target any eligible source, including originals not rendered here.
-        for id in &source_ids {
-            let document = catalog.get(id)?.handle().try_local_document()?;
+        Ok(())
+    }
+
+    fn add_document_selection(
+        &mut self,
+        selection: &mut ResourceQuery,
+        prefix: &str,
+        source_ids: &BTreeSet<ResourceId>,
+        queries: &mut QueryEvidenceTable,
+    ) -> Result<()> {
+        let result = self.select_pages(selection, queries)?;
+        result.local_documents()?;
+        self.add_document_pages(result.ids(), prefix, source_ids)
+    }
+
+    fn add_composed(
+        &mut self,
+        key: &str,
+        route: &str,
+        view: &mut PublicationSpec,
+        registry: &ComponentRegistry,
+    ) -> Result<()> {
+        self.reserve_page(key, route)?;
+        let assembly = PublicationAssembly::resolve(view, self.catalog.clone(), registry)?;
+        self.placements = self
+            .placements
+            .checked_add(assembly.placements().len())
+            .ok_or_else(|| fail(Code::ResourceLimit, "site occurrence overflow"))?;
+        if self.placements > self.catalog.limits().occurrences {
+            return Err(fail(
+                Code::ResourceLimit,
+                "cumulative site occurrences exceeded",
+            ));
+        }
+        *view = assembly.spec().clone();
+        self.selected
+            .push((key.into(), assembly.composition_fingerprint().to_owned()));
+        self.insert(
+            route.into(),
+            SiteRoute::Composed {
+                key: key.into(),
+                assembly: Arc::new(assembly),
+            },
+        )
+    }
+
+    fn reserve_page(&mut self, key: &str, route: &str) -> Result<()> {
+        if key.is_empty()
+            || key.len() > self.catalog.limits().string_bytes
+            || !self.page_keys.insert(key.into())
+        {
+            return Err(fail(
+                Code::DuplicateOccurrenceKey,
+                "site page keys must be bounded and unique",
+            ));
+        }
+        if !route.ends_with(".html") {
+            return Err(fail(
+                Code::UnsafeUrl,
+                "composed page route must end in .html",
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_document_pages(
+        &mut self,
+        ids: &[ResourceId],
+        prefix: &str,
+        source_ids: &BTreeSet<ResourceId>,
+    ) -> Result<()> {
+        for id in ids {
+            if !source_ids.contains(id) {
+                return Err(fail(
+                    Code::InvalidSource,
+                    "document page is outside declared source scope",
+                ));
+            }
+            let route = document_route(self.catalog, id, prefix)?;
+            self.insert(
+                route.clone(),
+                SiteRoute::Document {
+                    source: ResourceRef::new(id.clone()),
+                },
+            )?;
+            if self.document_routes.insert(id.clone(), route).is_some() {
+                return Err(fail(
+                    Code::OutputConflict,
+                    "local document has multiple source page routes",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_local_links(&self, source_ids: &BTreeSet<ResourceId>) -> Result<()> {
+        for id in source_ids {
+            let document = self.catalog.get(id)?.handle().try_local_document()?;
             for reference in document.references() {
                 let target = ResourceId::local(&reference.link.target.0)?;
-                let entry = catalog.get(&target).map_err(|_| {
-                    fail(
-                        Code::UnresolvedReference,
-                        "local link target is not an eligible source",
-                    )
-                })?;
-                if !document_routes.contains_key(&target) && entry.original_url().is_none() {
-                    return Err(fail(
-                        Code::UnresolvedReference,
-                        "unrendered local link requires an original URL mapping",
-                    ));
-                }
+                self.check_local_link(&target)?;
             }
         }
+        Ok(())
+    }
+
+    fn check_local_link(&self, target: &ResourceId) -> Result<()> {
+        let entry = self.catalog.get(target).map_err(|_| {
+            fail(
+                Code::UnresolvedReference,
+                "local link target is not an eligible source",
+            )
+        })?;
+        if !self.document_routes.contains_key(target) && entry.original_url().is_none() {
+            return Err(fail(
+                Code::UnresolvedReference,
+                "unrendered local link requires an original URL mapping",
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_generated_pages(&mut self, spec: &mut SiteSpec) -> Result<()> {
         for entry in &mut spec.entries {
-            match entry {
-                SiteEntrySpec::TagPages { selection } => {
-                    let result = catalog.select(selection)?;
-                    record_selection(&mut spec.queries, &result, limits)?;
-                    *selection = result.query().clone();
-                    let mut tags = BTreeMap::<String, (String, Vec<ResourceRef>)>::new();
-                    for source in result.iter() {
-                        for tag in &source.descriptor().topics {
-                            generated_references =
-                                generated_references.checked_add(1).ok_or_else(|| {
-                                    fail(Code::ResourceLimit, "site generated reference overflow")
-                                })?;
-                            if generated_references > limits.occurrences {
-                                return Err(fail(
-                                    Code::ResourceLimit,
-                                    "site generated reference limit exceeded",
-                                ));
-                            }
-                            let group = tags
-                                .entry(topic_key(tag)?)
-                                .or_insert_with(|| (tag.clone(), vec![]));
-                            group.1.push(source.reference());
-                        }
-                    }
-                    for (_, (label, resources)) in tags {
-                        let slug = slugify!(&label);
-                        if slug.is_empty() {
-                            return Err(fail(Code::UnsafeUrl, "tag cannot produce a route"));
-                        }
-                        insert(
-                            &mut routes,
-                            &mut folded,
-                            format!("tags/{slug}.html"),
-                            SiteRoute::Tag { label, resources },
-                            limits.occurrences,
-                        )?;
-                    }
-                }
-                SiteEntrySpec::Search { selection } => {
-                    let result = catalog.select(selection)?;
-                    record_selection(&mut spec.queries, &result, limits)?;
-                    generated_references = generated_references
-                        .checked_add(result.len())
-                        .ok_or_else(|| {
-                            fail(Code::ResourceLimit, "site generated reference overflow")
-                        })?;
-                    if generated_references > limits.occurrences {
-                        return Err(fail(
-                            Code::ResourceLimit,
-                            "site generated reference limit exceeded",
-                        ));
-                    }
-                    *selection = result.query().clone();
-                    insert(
-                        &mut routes,
-                        &mut folded,
-                        "search.html".into(),
-                        SiteRoute::SearchPage,
-                        limits.occurrences,
-                    )?;
-                    insert(
-                        &mut routes,
-                        &mut folded,
-                        "search/index.json".into(),
-                        SiteRoute::SearchIndex {
-                            resources: result.ids().iter().cloned().map(ResourceRef::new).collect(),
-                        },
-                        limits.occurrences,
-                    )?;
-                    insert(
-                        &mut routes,
-                        &mut folded,
-                        "search/client.js".into(),
-                        SiteRoute::SearchClient,
-                        limits.occurrences,
-                    )?;
-                }
-                SiteEntrySpec::Redirects { selection } => {
-                    let result = catalog.select(selection)?;
-                    record_selection(&mut spec.queries, &result, limits)?;
-                    result.local_documents()?;
-                    *selection = result.query().clone();
-                    for id in result.ids() {
-                        let target = document_routes.get(id).ok_or_else(|| {
-                            fail(
-                                Code::InvalidSource,
-                                "redirect target requires a generated local document page",
-                            )
-                        })?;
-                        let (prefix, _) = target.rsplit_once('/').expect("document page prefix");
-                        for route in previous_routes(&catalog, id, prefix)? {
-                            insert(
-                                &mut routes,
-                                &mut folded,
-                                route,
-                                SiteRoute::Redirect {
-                                    target: target.clone(),
-                                    source: ResourceRef::new(id.clone()),
-                                },
-                                limits.occurrences,
-                            )?;
-                        }
-                    }
-                }
-                _ => {}
+            self.add_generated_pages(entry, &mut spec.queries)?;
+        }
+        Ok(())
+    }
+
+    fn add_generated_pages(
+        &mut self,
+        entry: &mut SiteEntrySpec,
+        queries: &mut QueryEvidenceTable,
+    ) -> Result<()> {
+        match entry {
+            SiteEntrySpec::TagPages { selection } => {
+                self.add_tags(&self.select_pages(selection, queries)?)
+            }
+            SiteEntrySpec::Search { selection } => {
+                self.add_search(&self.select_pages(selection, queries)?)
+            }
+            SiteEntrySpec::Redirects { selection } => {
+                self.add_redirects(&self.select_pages(selection, queries)?)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn select_pages(
+        &self,
+        selection: &mut ResourceQuery,
+        queries: &mut QueryEvidenceTable,
+    ) -> Result<ResourceSelection> {
+        let result = self.catalog.select(selection)?;
+        record_selection(queries, &result, self.catalog.limits())?;
+        *selection = result.query().clone();
+        Ok(result)
+    }
+
+    fn charge_generated_references(&mut self, count: usize) -> Result<()> {
+        self.generated_references = self
+            .generated_references
+            .checked_add(count)
+            .ok_or_else(|| fail(Code::ResourceLimit, "site generated reference overflow"))?;
+        if self.generated_references > self.catalog.limits().occurrences {
+            return Err(fail(
+                Code::ResourceLimit,
+                "site generated reference limit exceeded",
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_tags(&mut self, result: &ResourceSelection) -> Result<()> {
+        let mut tags = BTreeMap::<String, (String, Vec<ResourceRef>)>::new();
+        for source in result.iter() {
+            for tag in &source.descriptor().topics {
+                self.charge_generated_references(1)?;
+                let group = tags
+                    .entry(topic_key(tag)?)
+                    .or_insert_with(|| (tag.clone(), vec![]));
+                group.1.push(source.reference());
             }
         }
-        if !routes.contains_key("index.html") {
+        for (_, (label, resources)) in tags {
+            self.insert_tag(label, resources)?;
+        }
+        Ok(())
+    }
+
+    fn insert_tag(&mut self, label: String, resources: Vec<ResourceRef>) -> Result<()> {
+        let slug = slugify!(&label);
+        if slug.is_empty() {
+            return Err(fail(Code::UnsafeUrl, "tag cannot produce a route"));
+        }
+        self.insert(
+            format!("tags/{slug}.html"),
+            SiteRoute::Tag { label, resources },
+        )
+    }
+
+    fn add_search(&mut self, result: &ResourceSelection) -> Result<()> {
+        self.charge_generated_references(result.len())?;
+        self.insert("search.html".into(), SiteRoute::SearchPage)?;
+        self.insert(
+            "search/index.json".into(),
+            SiteRoute::SearchIndex {
+                resources: result.ids().iter().cloned().map(ResourceRef::new).collect(),
+            },
+        )?;
+        self.insert("search/client.js".into(), SiteRoute::SearchClient)
+    }
+
+    fn add_redirects(&mut self, result: &ResourceSelection) -> Result<()> {
+        result.local_documents()?;
+        for id in result.ids() {
+            self.add_document_redirects(id)?;
+        }
+        Ok(())
+    }
+
+    fn add_document_redirects(&mut self, id: &ResourceId) -> Result<()> {
+        let target = self.document_routes.get(id).cloned().ok_or_else(|| {
+            fail(
+                Code::InvalidSource,
+                "redirect target requires a generated local document page",
+            )
+        })?;
+        let (prefix, _) = target.rsplit_once('/').expect("document page prefix");
+        for route in previous_routes(self.catalog, id, prefix)? {
+            self.insert(
+                route,
+                SiteRoute::Redirect {
+                    target: target.clone(),
+                    source: ResourceRef::new(id.clone()),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_limits(&self, spec: &SiteSpec, property_bytes: usize) -> Result<()> {
+        if !self.routes.contains_key("index.html") {
             return Err(fail(
                 Code::InvalidProperty,
                 "site requires an explicit index.html page",
             ));
         }
+        let limits = self.catalog.limits();
         if property_bytes.saturating_add(query_evidence_bytes(&spec.queries, limits)?)
             > limits.property_bytes
         {
@@ -510,53 +613,99 @@ impl SiteAssembly {
                 "site properties and query evidence exceed byte limit",
             ));
         }
+        self.check_retained_selection()
+    }
+
+    fn check_retained_selection(&self) -> Result<()> {
         // Bounds apply across repeated generation intentions, not just each query.
-        let generated = routes.values().try_fold(0usize, |sum, route| {
-            let n = match route {
+        let generated = self.routes.values().try_fold(0usize, |total, route| {
+            let count = match route {
                 SiteRoute::Tag { resources, .. } | SiteRoute::SearchIndex { resources } => {
                     resources.len()
                 }
                 _ => 1,
             };
-            sum.checked_add(n)
+            total
+                .checked_add(count)
                 .ok_or_else(|| fail(Code::ResourceLimit, "site retained selection overflow"))
         })?;
-        if generated > limits.occurrences {
+        if generated > self.catalog.limits().occurrences {
             return Err(fail(
                 Code::ResourceLimit,
                 "site retained selection limit exceeded",
             ));
         }
-        let mut consumed_ids = BTreeSet::new();
-        for route in routes.values() {
+        Ok(())
+    }
+
+    fn fingerprint(&self, spec: &SiteSpec) -> Result<String> {
+        let consumed = self.consumed_ids();
+        let revisions = consumed
+            .iter()
+            .map(|id| {
+                self.catalog
+                    .get(id)
+                    .map(|entry| (id, &entry.descriptor().revision))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        fingerprint(
+            "resource-site-composition/v1",
+            &(spec, &self.selected, revisions),
+        )
+    }
+
+    fn consumed_ids(&self) -> BTreeSet<ResourceId> {
+        let mut consumed = BTreeSet::new();
+        for route in self.routes.values() {
             match route {
                 SiteRoute::Tag { resources, .. } | SiteRoute::SearchIndex { resources } => {
-                    consumed_ids.extend(resources.iter().map(|r| r.id.clone()))
+                    consumed.extend(resources.iter().map(|reference| reference.id.clone()));
                 }
                 SiteRoute::Document { source } | SiteRoute::Redirect { source, .. } => {
-                    consumed_ids.insert(source.id.clone());
+                    consumed.insert(source.id.clone());
                 }
                 SiteRoute::Composed { assembly, .. } => {
-                    consumed_ids.extend(assembly.sources().iter().map(|r| r.id.clone()))
+                    consumed.extend(
+                        assembly
+                            .sources()
+                            .iter()
+                            .map(|revision| revision.id.clone()),
+                    );
                 }
                 _ => {}
             }
         }
-        let revisions = consumed_ids
-            .iter()
-            .map(|id| catalog.get(id).map(|e| (id, &e.descriptor().revision)))
-            .collect::<Result<Vec<_>>>()?;
-        let composition_fingerprint = fingerprint(
-            "resource-site-composition/v1",
-            &(&spec, &selected, revisions),
-        )?;
+        consumed
+    }
+}
+
+impl SiteAssembly {
+    pub fn resolve(
+        spec: &SiteSpec,
+        catalog: PublicationCatalog,
+        registry: &ComponentRegistry,
+    ) -> Result<Self> {
+        validate_site_scope(spec, &catalog)?;
+        let scope = catalog.select(&spec.source_scope)?;
+        scope.local_documents()?;
+        let source_ids = scope.ids().iter().cloned().collect();
+        let property_bytes = site_property_bytes(spec, &catalog)?;
+        let mut spec = spec.clone();
+        spec.source_scope = scope.query().clone();
+
+        let mut plan = RoutePlan::new(&catalog);
+        plan.resolve_source_pages(&mut spec, &source_ids, registry)?;
+        plan.check_local_links(&source_ids)?;
+        plan.resolve_generated_pages(&mut spec)?;
+        plan.validate_limits(&spec, property_bytes)?;
+        let composition_fingerprint = plan.fingerprint(&spec)?;
         Ok(Self {
             source_scope_evidence: scope.evidence(),
             spec,
-            catalog,
-            routes,
+            routes: plan.routes,
             source_ids,
-            document_routes,
+            document_routes: plan.document_routes,
+            catalog,
             composition_fingerprint,
         })
     }

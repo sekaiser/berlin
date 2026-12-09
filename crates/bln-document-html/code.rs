@@ -44,10 +44,13 @@ impl CodeListings {
         Self::for_blocks(&document.blocks)
     }
     pub(super) fn for_blocks(blocks: &[Block]) -> Self {
-        let mut targets = Vec::new();
-        let mut links = Vec::new();
-        let mut candidates = HashMap::new();
-        collect_references(blocks, &mut targets, &mut links, &mut candidates);
+        let mut references = ListingReferences::default();
+        references.collect(blocks);
+        let ListingReferences {
+            targets,
+            links,
+            mut candidates,
+        } = references;
         let mut listings = Self {
             explanations: targets
                 .into_iter()
@@ -172,20 +175,10 @@ impl CodeListings {
             None | Some("nil" | "text" | "plaintext") => "Text",
             Some(language) => language,
         };
-        write!(output, "<figure class=\"code-listing\" id=\"{id}\">")?;
-        write!(
-            output,
-            "<figcaption class=\"code-toolbar\"><span class=\"code-language\">{}</span>",
-            escape(label)
-        )?;
-        if let Some(caption) = caption {
-            write!(output, "<span class=\"code-caption\">{caption}</span>")?;
-        }
-        write!(
-            output,
-            "<span class=\"code-actions\"><a href=\"#{id}\" aria-label=\"Link to code listing\">Link</a><button type=\"button\" class=\"code-copy\" hidden>Copy</button></span><span class=\"code-status\" role=\"status\"></span></figcaption>"
-        )?;
-        if !notes.is_empty() {
+        write_listing_caption(output, &id, label, caption)?;
+        if notes.is_empty() {
+            self.write_unannotated(highlighter, output, &id, code, language)?;
+        } else {
             self.write_annotated(
                 output,
                 &id,
@@ -193,14 +186,24 @@ impl CodeListings {
                 line_highlighter.expect("annotated code has a line highlighter"),
                 notes,
             )?;
-            output.push_str("</figure>\n");
-            return Ok(());
         }
+        output.push_str("</figure>\n");
+        Ok(())
+    }
+
+    fn write_unannotated(
+        &self,
+        highlighter: &SyntectAdapter,
+        output: &mut crate::output::Output,
+        id: &str,
+        code: &CodeBlock,
+        language: Option<&str>,
+    ) -> fmt::Result {
         output.push_str("<div class=\"code-content\">");
         let lines = code.value.lines().count();
         if lines > 1 || code.references.line_anchor_prefix.is_some() || !code.highlights.is_empty()
         {
-            self.write_line_links(output, &id, code)?;
+            self.write_line_links(output, id, code)?;
         }
         output.push_str("<pre tabindex=\"0\" aria-label=\"Code listing\">");
         let mut attributes = HashMap::new();
@@ -209,7 +212,7 @@ impl CodeListings {
         }
         highlighter.write_code_tag(output, attributes)?;
         highlighter.write_highlighted(output, language, &code.value)?;
-        output.push_str("</code></pre></div></figure>\n");
+        output.push_str("</code></pre></div>");
         Ok(())
     }
 
@@ -255,39 +258,50 @@ impl CodeListings {
                 if highlighted { " is-highlighted" } else { "" },
                 escape_attribute(&self.qualify(&target))
             )?;
-            if let Some(notes) = notes.get(&target) {
-                write!(
-                    output,
-                    "<details class=\"code-note\"><summary aria-label=\"Notes for line {line}\">Note</summary><div class=\"code-explanations\">"
-                )?;
-                for note in notes {
-                    write!(
-                        output,
-                        "<div class=\"code-explanation\" id=\"{}\">{}</div>",
-                        escape_attribute(&self.qualify(&note.anchor)),
-                        note.html
-                    )?;
-                }
-                output.push_str("</div></details>");
-            }
-            // Keep return links for references that remain ordinary prose.
-            if let Some(anchors) = self.explanations.get(&target) {
-                for anchor in anchors.iter().filter(|anchor| {
-                    !self
-                        .inline_notes
-                        .get(&target)
-                        .is_some_and(|notes| notes.iter().any(|note| &note.anchor == *anchor))
-                }) {
-                    write!(
-                        output,
-                        "<a class=\"code-context-link\" href=\"#{}\">Context</a>",
-                        escape_attribute(&self.qualify(anchor))
-                    )?;
-                }
-            }
+            self.write_annotation(output, &target, line, notes.get(&target).map(Vec::as_slice))?;
             output.push_str("</div>");
         }
         output.push_str("</div></div>");
+        Ok(())
+    }
+
+    fn write_annotation(
+        &self,
+        output: &mut crate::output::Output,
+        target: &str,
+        line: usize,
+        notes: Option<&[RenderedNote]>,
+    ) -> fmt::Result {
+        if let Some(notes) = notes {
+            write!(
+                output,
+                "<details class=\"code-note\"><summary aria-label=\"Notes for line {line}\">Note</summary><div class=\"code-explanations\">"
+            )?;
+            for note in notes {
+                write!(
+                    output,
+                    "<div class=\"code-explanation\" id=\"{}\">{}</div>",
+                    escape_attribute(&self.qualify(&note.anchor)),
+                    note.html
+                )?;
+            }
+            output.push_str("</div></details>");
+        }
+        // Keep return links for references that remain ordinary prose.
+        if let Some(anchors) = self.explanations.get(target) {
+            for anchor in anchors.iter().filter(|anchor| {
+                !self
+                    .inline_notes
+                    .get(target)
+                    .is_some_and(|notes| notes.iter().any(|note| &note.anchor == *anchor))
+            }) {
+                write!(
+                    output,
+                    "<a class=\"code-context-link\" href=\"#{}\">Context</a>",
+                    escape_attribute(&self.qualify(anchor))
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -354,99 +368,126 @@ impl CodeListings {
                 .as_ref()
                 .and_then(|target| self.explanations.get(target))
             {
-                for (index, note) in notes.iter().enumerate() {
-                    write!(
-                        output,
-                        "<a class=\"code-note-link\" href=\"#{}\" aria-label=\"Explanation {} for line {line}\">{}</a>",
-                        escape_attribute(&self.qualify(note)),
-                        index + 1,
-                        if notes.len() == 1 {
-                            "Note".into()
-                        } else {
-                            format!("Note {}", index + 1)
-                        }
-                    )?;
-                }
+                self.write_note_links(output, line, notes)?;
             }
             output.push_str("</div>");
         }
         output.push_str("</div>");
         Ok(())
     }
+    fn write_note_links(
+        &self,
+        output: &mut crate::output::Output,
+        line: usize,
+        notes: &[String],
+    ) -> fmt::Result {
+        for (index, note) in notes.iter().enumerate() {
+            write!(
+                output,
+                "<a class=\"code-note-link\" href=\"#{}\" aria-label=\"Explanation {} for line {line}\">{}</a>",
+                escape_attribute(&self.qualify(note)),
+                index + 1,
+                if notes.len() == 1 {
+                    "Note".into()
+                } else {
+                    format!("Note {}", index + 1)
+                }
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn write_listing_caption(
+    output: &mut crate::output::Output,
+    id: &str,
+    label: &str,
+    caption: Option<&str>,
+) -> fmt::Result {
+    write!(output, "<figure class=\"code-listing\" id=\"{id}\">")?;
+    write!(
+        output,
+        "<figcaption class=\"code-toolbar\"><span class=\"code-language\">{}</span>",
+        escape(label)
+    )?;
+    if let Some(caption) = caption {
+        write!(output, "<span class=\"code-caption\">{caption}</span>")?;
+    }
+    write!(
+        output,
+        "<span class=\"code-actions\"><a href=\"#{id}\" aria-label=\"Link to code listing\">Link</a><button type=\"button\" class=\"code-copy\" hidden>Copy</button></span><span class=\"code-status\" role=\"status\"></span></figcaption>"
+    )?;
+    Ok(())
 }
 
 fn escape_attribute(value: &str) -> String {
     escape(value).replace('"', "&quot;")
 }
 
-fn collect_references(
-    blocks: &[Block],
-    targets: &mut Vec<String>,
-    links: &mut Vec<String>,
-    candidates: &mut HashMap<usize, NoteCandidate>,
-) {
-    for block in blocks {
-        match block {
-            Block::Code(code) => {
-                if let Some(caption) = &code.caption {
-                    collect_links(caption, links);
-                }
-                if let Some(prefix) = &code.references.line_anchor_prefix {
-                    targets.extend((0..code.value.lines().count()).map(|offset| {
-                        format!(
-                            "{prefix}-{}",
-                            code.references.first_line.saturating_add(offset)
-                        )
-                    }));
-                }
+#[derive(Default)]
+struct ListingReferences {
+    targets: Vec<String>,
+    links: Vec<String>,
+    candidates: HashMap<usize, NoteCandidate>,
+}
+
+impl ListingReferences {
+    fn collect(&mut self, blocks: &[Block]) {
+        for block in blocks {
+            for passage in block.inline_passages() {
+                collect_links(passage, &mut self.links);
             }
-            Block::Paragraph { content } | Block::Heading { content, .. } => {
-                collect_links(content, links)
-            }
-            Block::Section { title, blocks, .. } => {
-                collect_links(title, links);
-                collect_references(blocks, targets, links, candidates);
-            }
-            Block::Component { blocks, .. }
-            | Block::BlockQuote { blocks }
-            | Block::FootnoteDefinition { blocks, .. } => {
-                collect_references(blocks, targets, links, candidates)
-            }
-            Block::List(list) => {
-                let list_start = links.len();
-                let eligible = list.items.iter().all(|item| {
-                    item.checked.is_none()
-                        && matches!(item.blocks.as_slice(), [Block::Paragraph { content }]
-                        if matches!(content.first(), Some(Inline::Link { .. })))
-                });
-                for item in &list.items {
-                    let index = links.len();
-                    collect_references(&item.blocks, targets, links, candidates);
-                    if eligible
-                        && let [Block::Paragraph { content }] = item.blocks.as_slice()
-                        && matches!(content.first(), Some(Inline::Link { .. }))
-                    {
-                        candidates.insert(
-                            index,
-                            NoteCandidate {
-                                content: content.clone(),
-                                list_start,
-                                list_len: list.items.len(),
-                            },
-                        );
+            match block {
+                Block::Code(code) => self.code_targets(code),
+                Block::List(list) => self.collect_list(&list.items),
+                _ => {
+                    for children in block.child_blocks() {
+                        self.collect(children);
                     }
                 }
             }
-            Block::Table(table) => {
-                for row in &table.rows {
-                    for cell in &row.cells {
-                        collect_links(cell, links);
-                    }
-                }
-            }
-            _ => {}
         }
     }
+
+    fn code_targets(&mut self, code: &CodeBlock) {
+        if let Some(prefix) = &code.references.line_anchor_prefix {
+            self.targets
+                .extend((0..code.value.lines().count()).map(|offset| {
+                    format!(
+                        "{prefix}-{}",
+                        code.references.first_line.saturating_add(offset)
+                    )
+                }));
+        }
+    }
+
+    fn collect_list(&mut self, items: &[berlin_document::ListItem]) {
+        let list_start = self.links.len();
+        let eligible = items
+            .iter()
+            .all(|item| item.checked.is_none() && note_content(item).is_some());
+        for item in items {
+            let index = self.links.len();
+            self.collect(&item.blocks);
+            if eligible && let Some(content) = note_content(item) {
+                self.candidates.insert(
+                    index,
+                    NoteCandidate {
+                        content: content.to_vec(),
+                        list_start,
+                        list_len: items.len(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn note_content(item: &berlin_document::ListItem) -> Option<&[Inline]> {
+    let [Block::Paragraph { content }] = item.blocks.as_slice() else {
+        return None;
+    };
+    matches!(content.first(), Some(Inline::Link { .. })).then_some(content)
 }
 
 fn collect_links(inlines: &[Inline], links: &mut Vec<String>) {

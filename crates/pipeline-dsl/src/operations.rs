@@ -220,61 +220,80 @@ impl PipelineTarget {
 // Inspect shared Rhai values by borrowing them before serde can expand a reused
 // string/array into many owned configuration values.
 fn preflight_preset(settings: &rhai::Map) -> Result<(), Box<rhai::EvalAltResult>> {
-    fn charge(remaining: &mut usize, bytes: usize) -> Result<(), Box<rhai::EvalAltResult>> {
-        *remaining = remaining
+    let mut budget = PresetPreflight {
+        remaining: berlin_publication::PublicationLimits::default().property_bytes,
+    };
+    budget.check_map(settings, 0)
+}
+
+struct PresetPreflight {
+    remaining: usize,
+}
+
+impl PresetPreflight {
+    fn charge(&mut self, bytes: usize) -> Result<(), Box<rhai::EvalAltResult>> {
+        self.remaining = self
+            .remaining
             .checked_sub(bytes)
             .ok_or("ResourceLimit: preset configuration byte budget exceeded before decoding")?;
         Ok(())
     }
-    fn map(
+
+    fn check_map(
+        &mut self,
         values: &rhai::Map,
-        remaining: &mut usize,
         depth: usize,
     ) -> Result<(), Box<rhai::EvalAltResult>> {
-        if depth > 32 {
-            return Err("ResourceLimit: preset configuration nesting exceeded".into());
-        }
+        check_preset_depth(depth)?;
         for (name, value) in values {
-            charge(remaining, name.len().saturating_add(16))?;
-            visit(value, remaining, depth + 1)?;
+            self.charge(name.len().saturating_add(16))?;
+            self.visit(value, depth + 1)?;
         }
         Ok(())
     }
-    fn visit(
-        value: &Dynamic,
-        remaining: &mut usize,
-        depth: usize,
-    ) -> Result<(), Box<rhai::EvalAltResult>> {
-        if depth > 32 {
-            return Err("ResourceLimit: preset configuration nesting exceeded".into());
-        }
-        charge(remaining, 16)?;
+
+    fn visit(&mut self, value: &Dynamic, depth: usize) -> Result<(), Box<rhai::EvalAltResult>> {
+        check_preset_depth(depth)?;
+        self.charge(16)?;
         if let Some(text) = value.read_lock::<ImmutableString>() {
-            if text.len() > 1_000_000 {
-                return Err("ResourceLimit: preset string budget exceeded before decoding".into());
-            }
-            charge(remaining, text.len())
+            self.check_string(&text)
         } else if let Some(values) = value.read_lock::<rhai::Array>() {
-            if values.len() > 10_000 {
-                return Err("ResourceLimit: preset array budget exceeded before decoding".into());
-            }
-            for value in values.iter() {
-                visit(value, remaining, depth + 1)?;
-            }
-            Ok(())
+            self.check_array(&values, depth)
         } else if let Some(values) = value.read_lock::<rhai::Map>() {
-            map(&values, remaining, depth + 1)
+            self.check_map(&values, depth + 1)
         } else if value.is::<bool>() || value.is::<rhai::INT>() || value.is_unit() {
             Ok(())
         } else {
             Err("InvalidProperty: preset options require plain configuration values".into())
         }
     }
-    map(
-        settings,
-        &mut berlin_publication::PublicationLimits::default().property_bytes,
-        0,
-    )
+
+    fn check_string(&mut self, text: &str) -> Result<(), Box<rhai::EvalAltResult>> {
+        if text.len() > 1_000_000 {
+            return Err("ResourceLimit: preset string budget exceeded before decoding".into());
+        }
+        self.charge(text.len())
+    }
+
+    fn check_array(
+        &mut self,
+        values: &rhai::Array,
+        depth: usize,
+    ) -> Result<(), Box<rhai::EvalAltResult>> {
+        if values.len() > 10_000 {
+            return Err("ResourceLimit: preset array budget exceeded before decoding".into());
+        }
+        values
+            .iter()
+            .try_for_each(|value| self.visit(value, depth + 1))
+    }
+}
+
+fn check_preset_depth(depth: usize) -> Result<(), Box<rhai::EvalAltResult>> {
+    if depth > 32 {
+        return Err("ResourceLimit: preset configuration nesting exceeded".into());
+    }
+    Ok(())
 }
 
 pub(super) fn register_operations(engine: &mut Engine) {
@@ -451,61 +470,81 @@ fn catalog(
         .resource_limits
         .validate()
         .map_err(|e| e.to_string())?;
-    let mut fragments = Vec::new();
-    let mut kinds = Vec::new();
-    let mut dependencies = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut node_count = 0usize;
-    for part in parts {
-        let (fragment, kind) = if part.is::<Documents>() {
-            (
-                part.cast::<Documents>().0,
-                berlin_core::ArtifactKind::Documents,
-            )
-        } else if part.is::<ExternalResources>() {
-            (
-                part.cast::<ExternalResources>().0,
-                berlin_core::ArtifactKind::ExternalResources,
-            )
-        } else {
-            return Err("catalog parts must be documents(...) or resources(...)".into());
-        };
-        if !seen.insert(fragment.output.as_str().to_owned()) {
-            return Err("catalog has a duplicate dependency".into());
+    let inputs = CatalogInputs::decode(parts)?;
+    inputs.build(options)
+}
+
+struct CatalogInputs {
+    inputs: Vec<(Fragment, berlin_core::ArtifactKind)>,
+    node_count: usize,
+}
+
+impl CatalogInputs {
+    fn decode(parts: rhai::Array) -> Result<Self, Box<rhai::EvalAltResult>> {
+        let mut inputs = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut node_count = 0usize;
+        for part in parts {
+            let (fragment, kind) = catalog_input(part)?;
+            if !seen.insert(fragment.output.as_str().to_owned()) {
+                return Err("catalog has a duplicate dependency".into());
+            }
+            node_count = node_count
+                .checked_add(fragment.nodes.len())
+                .ok_or("catalog graph size overflow")?;
+            if node_count > 10_000 {
+                return Err("catalog graph node limit exceeded".into());
+            }
+            inputs.push((fragment, kind));
         }
-        node_count = node_count
-            .checked_add(fragment.nodes.len())
-            .ok_or("catalog graph size overflow")?;
-        if node_count > 10_000 {
-            return Err("catalog graph node limit exceeded".into());
+        Ok(Self { inputs, node_count })
+    }
+
+    fn build(self, options: CatalogConfig) -> Result<Catalog, Box<rhai::EvalAltResult>> {
+        let budget = self.inputs[0].0.budget.clone();
+        budget.charge(options.0.as_ref())?;
+        for (fragment, _) in &self.inputs {
+            budget.charge(fragment.nodes.as_ref())?;
         }
-        kinds.push(kind);
-        dependencies.push(fragment.output.clone());
-        fragments.push(fragment);
+        let mut nodes = Vec::with_capacity(self.node_count + 1);
+        let mut kinds = Vec::with_capacity(self.inputs.len());
+        let mut dependencies = Vec::with_capacity(self.inputs.len());
+        for (fragment, kind) in self.inputs {
+            nodes.extend(fragment.nodes.iter().cloned());
+            kinds.push(kind);
+            dependencies.push(fragment.output);
+        }
+        let mut node = PipelineNode::new(
+            "catalog",
+            Operation::AssembleCatalog {
+                parts: kinds,
+                options: Box::new(options.0.as_ref().clone()),
+            },
+        );
+        node.dependencies = dependencies;
+        nodes.push(node);
+        Ok(Catalog(Fragment {
+            budget,
+            nodes: Arc::new(nodes),
+            output: "catalog".into(),
+        }))
     }
-    let budget = fragments[0].budget.clone();
-    budget.charge(options.0.as_ref())?;
-    for fragment in &fragments {
-        budget.charge(fragment.nodes.as_ref())?;
+}
+
+fn catalog_input(
+    part: Dynamic,
+) -> Result<(Fragment, berlin_core::ArtifactKind), Box<rhai::EvalAltResult>> {
+    use berlin_core::ArtifactKind;
+    if part.is::<Documents>() {
+        Ok((part.cast::<Documents>().0, ArtifactKind::Documents))
+    } else if part.is::<ExternalResources>() {
+        Ok((
+            part.cast::<ExternalResources>().0,
+            ArtifactKind::ExternalResources,
+        ))
+    } else {
+        Err("catalog parts must be documents(...) or resources(...)".into())
     }
-    let mut nodes = Vec::with_capacity(node_count + 1);
-    for fragment in fragments {
-        nodes.extend(fragment.nodes.iter().cloned());
-    }
-    let mut node = PipelineNode::new(
-        "catalog",
-        Operation::AssembleCatalog {
-            parts: kinds,
-            options: Box::new(options.0.as_ref().clone()),
-        },
-    );
-    node.dependencies = dependencies;
-    nodes.push(node);
-    Ok(Catalog(Fragment {
-        budget,
-        nodes: Arc::new(nodes),
-        output: "catalog".into(),
-    }))
 }
 fn compose(catalog: Catalog, composer: FnPtr) -> Result<Composed, Box<rhai::EvalAltResult>> {
     if composer.is_curried() || composer.is_anonymous() {

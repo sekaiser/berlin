@@ -78,6 +78,41 @@ impl PrintConfig {
             clear_screen,
         }
     }
+
+    fn started(&self) {
+        info!(
+            "{} {} started.",
+            colors::intense_blue(self.banner),
+            self.job_name
+        );
+    }
+
+    fn changed(&self, paths: &[PathBuf]) {
+        let message = paths
+            .first()
+            .map(|path| format!("Rebuilding after change to {path:?}"))
+            .unwrap_or_else(|| "Rebuilding after file change".into());
+        info!(
+            "{} {}",
+            colors::intense_blue(self.banner),
+            colors::gray(message)
+        );
+    }
+
+    fn finished(&self, success: bool) {
+        info!(
+            "{} {} {}. Watching for changes...",
+            colors::intense_blue(self.banner),
+            self.job_name,
+            if success { "finished" } else { "failed" }
+        );
+    }
+
+    fn clear_terminal(&self) {
+        if self.clear_screen && std::io::stderr().is_terminal() {
+            eprint!("{CLEAR_SCREEN}");
+        }
+    }
 }
 
 pub async fn watch_recv<O, F>(
@@ -96,63 +131,55 @@ where
     sync_paths_to_watcher(&mut watcher, &paths_to_watch()?, &mut watched_paths)?;
     let mut changed_paths: Option<Vec<PathBuf>> = None;
 
-    info!(
-        "{} {} started.",
-        colors::intense_blue(print_config.banner),
-        print_config.job_name
-    );
-
+    print_config.started();
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
     loop {
-        // Refresh theme dependencies after configuration edits. Keep previous
-        // watches on invalid edits so fixing the pipeline still triggers a build.
-        match paths_to_watch() {
-            Ok(paths) => sync_paths_to_watcher(&mut watcher, &paths, &mut watched_paths)?,
-            Err(error) => log::warn!("Unable to refresh watch paths: {error}"),
-        }
+        refresh_paths(&mut watcher, &paths_to_watch, &mut watched_paths)?;
         if let Some(paths) = &changed_paths {
-            let message = paths
-                .first()
-                .map(|path| format!("Rebuilding after change to {path:?}"))
-                .unwrap_or_else(|| "Rebuilding after file change".into());
-            log::info!(
-                "{} {}",
-                colors::intense_blue(print_config.banner),
-                colors::gray(message)
-            );
+            print_config.changed(paths);
         }
-
-        let success = match operation(changed_paths.take()) {
-            Ok(future) => match future.await {
-                Ok(()) => true,
-                Err(error) => {
-                    if error.is::<super::process::Interrupted>() {
-                        return Err(error);
-                    }
-                    eprintln!(
-                        "{}: {}",
-                        colors::red_bold("error"),
-                        format!("{error:#}").trim_start_matches("error: ")
-                    );
-                    false
-                }
-            },
-            Err(error) => return Err(error),
-        };
-
-        info!(
-            "{} {} {}. Watching for changes...",
-            colors::intense_blue(print_config.banner),
-            print_config.job_name,
-            if success { "finished" } else { "failed" }
-        );
+        let success = wait_for_operation(operation(changed_paths.take())?).await?;
+        print_config.finished(success);
 
         changed_paths = select! {
             paths = events.recv() => paths?,
-            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = &mut shutdown => return Ok(()),
         };
 
-        if print_config.clear_screen && std::io::stderr().is_terminal() {
-            eprint!("{}", CLEAR_SCREEN);
+        print_config.clear_terminal();
+    }
+}
+
+fn refresh_paths(
+    watcher: &mut RecommendedWatcher,
+    paths_to_watch: impl Fn() -> Result<Vec<PathBuf>, Error>,
+    watched: &mut HashSet<PathBuf>,
+) -> Result<(), Error> {
+    // Keep previous subscriptions on invalid edits so repairing the pipeline
+    // still triggers a build.
+    match paths_to_watch() {
+        Ok(paths) => sync_paths_to_watcher(watcher, &paths, watched),
+        Err(error) => {
+            log::warn!("Unable to refresh watch paths: {error}");
+            Ok(())
+        }
+    }
+}
+
+async fn wait_for_operation(
+    future: impl Future<Output = Result<(), Error>>,
+) -> Result<bool, Error> {
+    match future.await {
+        Ok(()) => Ok(true),
+        Err(error) if error.is::<super::process::Interrupted>() => Err(error),
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                colors::red_bold("error"),
+                format!("{error:#}").trim_start_matches("error: ")
+            );
+            Ok(false)
         }
     }
 }

@@ -19,27 +19,15 @@ pub fn commands(source: &str) -> Vec<Command<'_>> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = bytes[i..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(bytes.len(), |offset| i + offset);
             }
             b'\\' => {
-                let start = i;
-                i += 1;
-                let name = i;
-                if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                        i += 1;
-                    }
-                    output.push(Command {
-                        name: &source[name..i],
-                        start,
-                        end: i,
-                        depth,
-                    });
-                } else if i < bytes.len() {
-                    i += source[i..].chars().next().unwrap().len_utf8();
-                }
+                let (command, end) = control_sequence(source, i, depth);
+                output.extend(command);
+                i = end;
             }
             b'{' => {
                 depth += 1;
@@ -53,6 +41,30 @@ pub fn commands(source: &str) -> Vec<Command<'_>> {
         }
     }
     output
+}
+
+fn control_sequence(source: &str, start: usize, depth: usize) -> (Option<Command<'_>>, usize) {
+    let name = start + 1;
+    let length = source.as_bytes()[name..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
+    let end = name + length;
+    if length == 0 {
+        return (
+            None,
+            name + source[name..].chars().next().map_or(0, char::len_utf8),
+        );
+    }
+    (
+        Some(Command {
+            name: &source[name..end],
+            start,
+            end,
+            depth,
+        }),
+        end,
+    )
 }
 
 pub fn optional(input: &str) -> Result<(Option<&str>, &str), Error> {
@@ -93,21 +105,8 @@ pub fn macro_definition(input: &str) -> Result<&str, Error> {
         .next()
         .ok_or_else(|| unsupported("missing macro definition"))?;
     let (name, rest) = group(&input[token.end..])?;
-    let name = name
-        .strip_prefix('\\')
-        .ok_or_else(|| unsupported("macro name must be a control sequence"))?;
-    if !simple_name(name) || reserved(name) {
-        return Err(unsupported("macro name overrides document structure"));
-    }
-    let (arity, rest) = optional(rest)?;
-    if let Some(arity) = arity
-        && !matches!(
-            arity,
-            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-        )
-    {
-        return Err(unsupported("macro arity must be 0 through 9"));
-    }
+    validate_macro_name(name)?;
+    let rest = macro_arity(rest)?;
     let (_, rest) = optional(rest)?;
     let (body, tail) = group(rest)?;
     if commands(body).iter().any(|token| reserved(token.name)) {
@@ -116,6 +115,25 @@ pub fn macro_definition(input: &str) -> Result<&str, Error> {
         ));
     }
     Ok(&input[..input.len() - tail.len()])
+}
+
+fn validate_macro_name(name: &str) -> Result<(), Error> {
+    let name = name
+        .strip_prefix('\\')
+        .ok_or_else(|| unsupported("macro name must be a control sequence"))?;
+    if !simple_name(name) || reserved(name) {
+        return Err(unsupported("macro name overrides document structure"));
+    }
+    Ok(())
+}
+
+fn macro_arity(rest: &str) -> Result<&str, Error> {
+    let (arity, rest) = optional(rest)?;
+    const ARITIES: &[&str] = &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    if arity.is_some_and(|arity| !ARITIES.contains(&arity)) {
+        return Err(unsupported("macro arity must be 0 through 9"));
+    }
+    Ok(rest)
 }
 
 fn reserved(name: &str) -> bool {

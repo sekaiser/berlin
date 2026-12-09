@@ -13,6 +13,17 @@ pub fn bibtex_entries(source: &str) -> Result<Vec<(String, String)>, Error> {
     if source.len() > 1024 * 1024 {
         return Err(unsupported("bibliography exceeds 1 MiB"));
     }
+    let mut rest = bibliography_body(source)?;
+    let mut entries = Vec::new();
+    while !rest.is_empty() {
+        let (key, body, tail) = next_item(rest)?;
+        entries.push((key.into(), body.replace(r"\newblock", " ").trim().into()));
+        rest = tail.trim();
+    }
+    Ok(entries)
+}
+
+fn bibliography_body(source: &str) -> Result<&str, Error> {
     let rest = source
         .trim()
         .strip_prefix(r"\begin{thebibliography}")
@@ -22,20 +33,18 @@ pub fn bibtex_entries(source: &str) -> Result<Vec<(String, String)>, Error> {
         .trim()
         .strip_suffix(r"\end{thebibliography}")
         .ok_or_else(|| unsupported("unclosed compiled bibliography"))?;
-    let mut entries = Vec::new();
-    let mut rest = rest.trim();
-    while !rest.is_empty() {
-        let item = rest
-            .strip_prefix(r"\bibitem")
-            .ok_or_else(|| unsupported("unsupported bibliography preamble or item"))?;
-        let (_, item) = crate::tex::optional(item)?;
-        let (key, body) = group(item)?;
-        let (body, tail) = match body.find(r"\bibitem") {
-            Some(index) => (&body[..index], &body[index..]),
-            None => (body, ""),
-        };
-        entries.push((key.into(), body.replace(r"\newblock", " ").trim().into()));
-        rest = tail.trim();
-    }
-    Ok(entries)
+    Ok(rest.trim())
+}
+
+fn next_item(rest: &str) -> Result<(&str, &str, &str), Error> {
+    let item = rest
+        .strip_prefix(r"\bibitem")
+        .ok_or_else(|| unsupported("unsupported bibliography preamble or item"))?;
+    let (_, item) = crate::tex::optional(item)?;
+    let (key, body) = group(item)?;
+    let (body, tail) = match body.find(r"\bibitem") {
+        Some(index) => (&body[..index], &body[index..]),
+        None => (body, ""),
+    };
+    Ok((key, body, tail))
 }

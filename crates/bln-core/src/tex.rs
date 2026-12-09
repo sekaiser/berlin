@@ -25,3 +25,16 @@ impl std::str::FromStr for TexEngine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TexEngine;
+
+    #[test]
+    fn only_supported_compilers_have_program_names() {
+        for name in ["pdflatex", "lualatex"] {
+            assert_eq!(name.parse::<TexEngine>().unwrap().program(), name);
+        }
+        assert!("xelatex".parse::<TexEngine>().is_err());
+    }
+}

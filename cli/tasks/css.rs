@@ -33,6 +33,73 @@ impl Mode {
     }
 }
 
+fn is_external_import(specifier: &str) -> bool {
+    specifier.starts_with('/') || url::Url::parse(specifier).is_ok()
+}
+
+struct LoadedSources<'a> {
+    entry: &'a super::SourceFile,
+    entry_path: PathBuf,
+    root: PathBuf,
+    files: FileProvider,
+    inputs: Mutex<BTreeMap<PathBuf, super::receipt::ConsumedInput>>,
+}
+impl SourceProvider for LoadedSources<'_> {
+    type Error = std::io::Error;
+    fn read<'a>(&'a self, file: &Path) -> Result<&'a str, Self::Error> {
+        let path = file.canonicalize()?;
+        let relative = path.strip_prefix(&self.root).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "CSS input leaves its declared root",
+            )
+        })?;
+        let text = if path == self.entry_path {
+            self.entry.text.as_str()
+        } else {
+            self.files.read(file)?
+        };
+        let input = super::receipt::ConsumedInput::new(
+            path.clone(),
+            format!("css/{}", relative.to_string_lossy().replace('\\', "/")),
+            text.as_bytes(),
+        );
+        let mut inputs = self
+            .inputs
+            .lock()
+            .map_err(|_| std::io::Error::other("CSS input tracking lock poisoned"))?;
+        if inputs
+            .get(&path)
+            .is_some_and(|prior| prior.sha256 != input.sha256)
+        {
+            return Err(std::io::Error::other(
+                "CSS dependency changed while compiling",
+            ));
+        }
+        inputs.insert(path, input);
+        Ok(text)
+    }
+    fn resolve(
+        &self,
+        specifier: &str,
+        originating_file: &Path,
+    ) -> Result<ResolveResult, Self::Error> {
+        if is_external_import(specifier) {
+            return Ok(ResolveResult::External(specifier.into()));
+        }
+        let path = originating_file.with_file_name(specifier);
+        if specifier.contains('\\') || !path.canonicalize()?.starts_with(&self.root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "CSS import leaves its declared root",
+            ));
+        }
+        // Preserve alias-relative import semantics. Canonical targets are
+        // checked for confinement and recorded when their bytes are read.
+        Ok(ResolveResult::File(path))
+    }
+}
+
 /// Compile the loaded entry while capturing the actual import bytes supplied
 /// to the bundler (including verified cache hits). Later entry edits cannot
 /// silently replace the explicit input, and imports enter the operational receipt.
@@ -41,69 +108,7 @@ pub(super) fn compile_loaded(
     root: &Path,
     artifact_cache: Option<&super::cache::ArtifactCache>,
 ) -> Result<(String, Vec<super::receipt::ConsumedInput>), Error> {
-    struct Sources<'a> {
-        entry: &'a super::SourceFile,
-        entry_path: PathBuf,
-        root: PathBuf,
-        files: FileProvider,
-        inputs: Mutex<BTreeMap<PathBuf, super::receipt::ConsumedInput>>,
-    }
-    impl SourceProvider for Sources<'_> {
-        type Error = std::io::Error;
-        fn read<'a>(&'a self, file: &Path) -> Result<&'a str, Self::Error> {
-            let path = file.canonicalize()?;
-            let relative = path.strip_prefix(&self.root).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "CSS input leaves its declared root",
-                )
-            })?;
-            let text = if path == self.entry_path {
-                self.entry.text.as_str()
-            } else {
-                self.files.read(file)?
-            };
-            let input = super::receipt::ConsumedInput::new(
-                path.clone(),
-                format!("css/{}", relative.to_string_lossy().replace('\\', "/")),
-                text.as_bytes(),
-            );
-            let mut inputs = self
-                .inputs
-                .lock()
-                .map_err(|_| std::io::Error::other("CSS input tracking lock poisoned"))?;
-            if inputs
-                .get(&path)
-                .is_some_and(|prior| prior.sha256 != input.sha256)
-            {
-                return Err(std::io::Error::other(
-                    "CSS dependency changed while compiling",
-                ));
-            }
-            inputs.insert(path, input);
-            Ok(text)
-        }
-        fn resolve(
-            &self,
-            specifier: &str,
-            originating_file: &Path,
-        ) -> Result<ResolveResult, Self::Error> {
-            if specifier.starts_with('/') || url::Url::parse(specifier).is_ok() {
-                return Ok(ResolveResult::External(specifier.into()));
-            }
-            let path = originating_file.with_file_name(specifier);
-            if specifier.contains('\\') || !path.canonicalize()?.starts_with(&self.root) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "CSS import leaves its declared root",
-                ));
-            }
-            // Preserve alias-relative import semantics. Canonical targets are
-            // checked for confinement and recorded when their bytes are read.
-            Ok(ResolveResult::File(path))
-        }
-    }
-    let sources = Sources {
+    let sources = LoadedSources {
         entry: source,
         entry_path: source.path.canonicalize()?,
         root: root.canonicalize()?,
@@ -140,6 +145,73 @@ fn compile_stylesheet(
     cache::compile(source, root, &sources, Mode::Stylesheet, cache)
 }
 
+struct SnapshotSources<'a> {
+    files: &'a BTreeMap<PathBuf, Vec<u8>>,
+    read: Mutex<BTreeSet<PathBuf>>,
+}
+impl SourceProvider for SnapshotSources<'_> {
+    type Error = std::io::Error;
+    fn read<'a>(&'a self, file: &Path) -> Result<&'a str, Self::Error> {
+        let bytes = self.files.get(file).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("missing captured stylesheet: {}", file.display()),
+            )
+        })?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        self.read
+            .lock()
+            .map_err(|_| std::io::Error::other("stylesheet input tracking lock poisoned"))?
+            .insert(file.to_owned());
+        Ok(text)
+    }
+    fn resolve(
+        &self,
+        specifier: &str,
+        originating_file: &Path,
+    ) -> Result<ResolveResult, Self::Error> {
+        if is_external_import(specifier) {
+            return Ok(ResolveResult::External(specifier.into()));
+        }
+        let denied = || {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "CSS import leaves captured stylesheet directory",
+            )
+        };
+        if specifier.contains('\\') {
+            return Err(denied());
+        }
+        let joined = originating_file
+            .parent()
+            .ok_or_else(denied)?
+            .join(specifier);
+        let path = normalize_stylesheet_path(&joined).ok_or_else(denied)?;
+        if !path.starts_with("styles") {
+            return Err(denied());
+        }
+        Ok(ResolveResult::File(path))
+    }
+}
+
+fn normalize_stylesheet_path(path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(normalized)
+}
+
 /// Bundle only captured bytes, with a recorded local import closure. No working
 /// directory, temporary stylesheet tree, network request or source reread.
 pub(super) fn compile_stylesheet_snapshot(
@@ -147,68 +219,7 @@ pub(super) fn compile_stylesheet_snapshot(
     files: &BTreeMap<PathBuf, Vec<u8>>,
     cache: Option<&super::cache::ArtifactCache>,
 ) -> Result<(String, BTreeSet<PathBuf>), Error> {
-    struct Sources<'a> {
-        files: &'a BTreeMap<PathBuf, Vec<u8>>,
-        read: Mutex<BTreeSet<PathBuf>>,
-    }
-    impl SourceProvider for Sources<'_> {
-        type Error = std::io::Error;
-        fn read<'a>(&'a self, file: &Path) -> Result<&'a str, Self::Error> {
-            let bytes = self.files.get(file).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("missing captured stylesheet: {}", file.display()),
-                )
-            })?;
-            let text = std::str::from_utf8(bytes)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            self.read
-                .lock()
-                .map_err(|_| std::io::Error::other("stylesheet input tracking lock poisoned"))?
-                .insert(file.to_owned());
-            Ok(text)
-        }
-        fn resolve(
-            &self,
-            specifier: &str,
-            originating_file: &Path,
-        ) -> Result<ResolveResult, Self::Error> {
-            if specifier.starts_with('/') || url::Url::parse(specifier).is_ok() {
-                return Ok(ResolveResult::External(specifier.into()));
-            }
-            let denied = || {
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "CSS import leaves captured stylesheet directory",
-                )
-            };
-            if specifier.contains('\\') {
-                return Err(denied());
-            }
-            let joined = originating_file
-                .parent()
-                .ok_or_else(denied)?
-                .join(specifier);
-            let mut path = PathBuf::new();
-            for component in joined.components() {
-                match component {
-                    std::path::Component::Normal(part) => path.push(part),
-                    std::path::Component::CurDir => {}
-                    std::path::Component::ParentDir => {
-                        if !path.pop() {
-                            return Err(denied());
-                        }
-                    }
-                    _ => return Err(denied()),
-                }
-            }
-            if !path.starts_with("styles") {
-                return Err(denied());
-            }
-            Ok(ResolveResult::File(path))
-        }
-    }
-    let source_provider = Sources {
+    let source_provider = SnapshotSources {
         files,
         read: Mutex::new(BTreeSet::new()),
     };
@@ -267,7 +278,7 @@ impl SourceProvider for StylesheetSources {
         specifier: &str,
         originating_file: &Path,
     ) -> Result<ResolveResult, Self::Error> {
-        if specifier.starts_with('/') || url::Url::parse(specifier).is_ok() {
+        if is_external_import(specifier) {
             return Ok(ResolveResult::External(specifier.to_owned()));
         }
         let path = originating_file.with_file_name(specifier).canonicalize()?;

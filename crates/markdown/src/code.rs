@@ -8,39 +8,46 @@ pub(super) fn from_node(node: &NodeCodeBlock) -> Result<Block, String> {
         .info
         .split_once(char::is_whitespace)
         .unwrap_or((&node.info, ""));
-    let mut references = CodeReferences::default();
-    let mut highlights = Vec::new();
-    let attributes = attributes.trim();
-    if let Some(attributes) = attributes.strip_prefix('{') {
-        let attributes = attributes
-            .strip_suffix('}')
-            .ok_or("Unclosed code attributes")?;
-        for attribute in split_attributes(attributes)? {
-            let Some((key, value)) = attribute.split_once('=') else {
-                continue;
-            };
-            let raw_value = value.trim();
-            let value = raw_value.trim_matches('"');
-            match key.trim() {
-                "lineanchors" => references.line_anchor_prefix = Some(value.into()),
-                "id" => references.id = Some(value.into()),
-                "hl_lines" => highlights = parse_highlights(raw_value)?,
-                "linenostart" => {
-                    references.first_line = value
-                        .parse()
-                        .map_err(|_| format!("Invalid code linenostart '{value}'"))?
-                }
-                _ => {} // Styling attributes remain renderer policy.
-            }
-        }
-    }
-    Ok(Block::Code(CodeBlock {
+    let mut code = CodeBlock {
         language: (!language.is_empty()).then(|| language.into()),
         value: node.literal.clone(),
-        references,
+        references: CodeReferences::default(),
         caption: None,
-        highlights,
-    }))
+        highlights: Vec::new(),
+    };
+    apply_attributes(attributes.trim(), &mut code)?;
+    Ok(Block::Code(code))
+}
+
+fn apply_attributes(attributes: &str, code: &mut CodeBlock) -> Result<(), String> {
+    let Some(attributes) = attributes.strip_prefix('{') else {
+        return Ok(());
+    };
+    let attributes = attributes
+        .strip_suffix('}')
+        .ok_or("Unclosed code attributes")?;
+    for attribute in split_attributes(attributes)? {
+        if let Some((key, value)) = attribute.split_once('=') {
+            apply_attribute(code, key.trim(), value.trim())?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_attribute(code: &mut CodeBlock, key: &str, raw_value: &str) -> Result<(), String> {
+    let value = raw_value.trim_matches('"');
+    match key {
+        "lineanchors" => code.references.line_anchor_prefix = Some(value.into()),
+        "id" => code.references.id = Some(value.into()),
+        "hl_lines" => code.highlights = parse_highlights(raw_value)?,
+        "linenostart" => {
+            code.references.first_line = value
+                .parse()
+                .map_err(|_| format!("Invalid code linenostart '{value}'"))?;
+        }
+        _ => {} // Styling attributes remain renderer policy.
+    }
+    Ok(())
 }
 
 fn parse_highlights(value: &str) -> Result<Vec<CodeLineRange>, String> {
@@ -74,31 +81,62 @@ fn parse_highlights(value: &str) -> Result<Vec<CodeLineRange>, String> {
 fn split_attributes(attributes: &str) -> Result<Vec<&str>, String> {
     let mut result = Vec::new();
     let mut start = 0;
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
+    let mut scanner = AttributeScanner::default();
     for (index, character) in attributes.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            '[' if !quoted => depth += 1,
-            ']' if !quoted => depth = depth.checked_sub(1).ok_or("Unbalanced code attributes")?,
-            ',' if !quoted && depth == 0 => {
-                result.push(&attributes[start..index]);
-                start = index + 1;
-            }
-            _ => {}
+        if scanner.separator(character)? {
+            result.push(&attributes[start..index]);
+            start = index + 1;
         }
     }
-    if quoted || depth != 0 {
-        return Err("Unclosed code attribute value".into());
-    }
+    scanner.finish()?;
     result.push(&attributes[start..]);
     Ok(result)
+}
+
+#[derive(Default)]
+struct AttributeScanner {
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl AttributeScanner {
+    fn separator(&mut self, character: char) -> Result<bool, String> {
+        if std::mem::take(&mut self.escaped) {
+            return Ok(false);
+        }
+        if character == '"' {
+            self.quoted = !self.quoted;
+        } else if self.quoted {
+            self.escaped = character == '\\';
+        } else {
+            return self.unquoted_separator(character);
+        }
+        Ok(false)
+    }
+
+    fn unquoted_separator(&mut self, character: char) -> Result<bool, String> {
+        match character {
+            '[' => self.depth += 1,
+            ']' => {
+                self.depth = self
+                    .depth
+                    .checked_sub(1)
+                    .ok_or("Unbalanced code attributes")?
+            }
+            ',' => return Ok(self.depth == 0),
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.quoted || self.depth != 0 {
+            Err("Unclosed code attribute value".into())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// ox-hugo puts a named source block's anchor immediately before its fence.

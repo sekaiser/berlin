@@ -30,7 +30,189 @@ pub struct PublicationAssembly {
     sources: Vec<ResourceRevision>,
     components: BTreeSet<ComponentKey>,
     composition_fingerprint: String,
-    excerpts: BTreeMap<(String, Option<String>), crate::ResolvedExcerpt>,
+    excerpts: Excerpts,
+}
+
+type Excerpts = BTreeMap<(String, Option<String>), crate::ResolvedExcerpt>;
+
+fn gather_references(
+    property: &Property,
+    catalog: &PublicationCatalog,
+    sources: &mut Vec<ResourceRef>,
+) -> Result<()> {
+    match property {
+        Property::Resource(reference) => sources.push(reference.clone()),
+        Property::Source(source) => sources.push(resolve_source_ref(catalog, source)?),
+        Property::Excerpt(excerpt) => sources.push(resolve_source_ref(catalog, &excerpt.source)?),
+        Property::List(values) => {
+            return values
+                .iter()
+                .try_for_each(|value| gather_references(value, catalog, sources));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_source_ref(
+    catalog: &PublicationCatalog,
+    source: &crate::ContentRef,
+) -> Result<ResourceRef> {
+    catalog.resolve(source)?;
+    ResourceRef::try_from(source)
+}
+
+fn resolve_revision(
+    catalog: &PublicationCatalog,
+    source: &ResourceRef,
+) -> Result<ResourceRevision> {
+    let entry = catalog.resolve_resource(source)?;
+    if entry.descriptor().title.trim().is_empty() {
+        return Err(crate::Diagnostic::new(
+            crate::Code::InvalidSource,
+            crate::Stage::Resolution,
+            "selected resource requires a title",
+        ));
+    }
+    if entry.original_url().is_none() {
+        return Err(crate::Diagnostic::new(
+            crate::Code::UnsafeUrl,
+            crate::Stage::Resolution,
+            "selected resource requires an original URL mapping",
+        ));
+    }
+    Ok(ResourceRevision {
+        id: source.id.clone(),
+        source: entry.source().clone(),
+        record_digest: entry.descriptor().revision.clone(),
+    })
+}
+fn visit_placements(
+    call: &ComponentCall,
+    catalog: &PublicationCatalog,
+    occurrences: &mut impl Iterator<Item = Occurrence>,
+    placements: &mut Vec<Placement>,
+    revisions: &mut BTreeMap<ResourceId, ResourceRevision>,
+    publication: &str,
+) -> Result<()> {
+    let occurrence = occurrences
+        .next()
+        .expect("validated traversal is unchanged");
+    let mut sources = Vec::new();
+    for property in call.properties.values() {
+        gather_references(property, catalog, &mut sources)
+            .map_err(|e| e.at(publication, &occurrence.path))?;
+    }
+    for source in &sources {
+        let resolved =
+            resolve_revision(catalog, source).map_err(|e| e.at(publication, &occurrence.path))?;
+        revisions.entry(source.id.clone()).or_insert(resolved);
+    }
+    placements.push(Placement {
+        occurrence,
+        sources,
+    });
+    for child in call.slots.values().flat_map(|children| &children.0) {
+        visit_placements(
+            child,
+            catalog,
+            occurrences,
+            placements,
+            revisions,
+            publication,
+        )?;
+    }
+    Ok(())
+}
+
+fn resolve_excerpt_property(
+    value: &Property,
+    catalog: &PublicationCatalog,
+    registry: &ComponentRegistry,
+    excerpts: &mut Excerpts,
+) -> Result<()> {
+    match value {
+        Property::Excerpt(reference) => {
+            let key = (reference.source.id.0.clone(), reference.section.clone());
+            if let std::collections::btree_map::Entry::Vacant(entry) = excerpts.entry(key) {
+                entry.insert(crate::excerpt::resolve_excerpt(
+                    catalog, reference, registry,
+                )?);
+            }
+        }
+        Property::List(values) => {
+            for value in values {
+                resolve_excerpt_property(value, catalog, registry, excerpts)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_excerpts(
+    call: &ComponentCall,
+    catalog: &PublicationCatalog,
+    registry: &ComponentRegistry,
+    excerpts: &mut Excerpts,
+) -> Result<()> {
+    for value in call.properties.values() {
+        resolve_excerpt_property(value, catalog, registry, excerpts)?;
+    }
+    for child in call.slots.values().flat_map(|children| &children.0) {
+        resolve_excerpts(child, catalog, registry, excerpts)?;
+    }
+    Ok(())
+}
+
+fn include_excerpt_sources(
+    sources: &mut BTreeMap<ResourceId, ResourceRevision>,
+    excerpts: &Excerpts,
+    catalog: &PublicationCatalog,
+) -> Result<()> {
+    for id in excerpts
+        .values()
+        .flat_map(|excerpt| &excerpt.linked_sources)
+    {
+        let reference = ResourceRef::local(id)?;
+        sources
+            .entry(reference.id.clone())
+            .or_insert(resolve_revision(catalog, &reference)?);
+    }
+    Ok(())
+}
+
+fn resolved_components(placements: &[Placement], excerpts: &Excerpts) -> BTreeSet<ComponentKey> {
+    placements
+        .iter()
+        .map(|placement| placement.occurrence.component.clone())
+        .chain(
+            excerpts
+                .values()
+                .flat_map(|excerpt| excerpt.semantic_components.iter().cloned()),
+        )
+        .collect()
+}
+
+fn composition_fingerprint(
+    spec: &PublicationSpec,
+    placements: &[Placement],
+    sources: &[ResourceRevision],
+    components: &BTreeSet<ComponentKey>,
+    registry: &ComponentRegistry,
+) -> Result<String> {
+    let schemas = components
+        .iter()
+        .map(|key| registry.schema(key))
+        .collect::<Result<Vec<_>>>()?;
+    let revisions = sources
+        .iter()
+        .map(|source| (&source.id, &source.record_digest))
+        .collect::<Vec<_>>();
+    fingerprint(
+        "resource-composition/v1",
+        &(spec, placements, revisions, schemas),
+    )
 }
 
 impl PublicationAssembly {
@@ -46,95 +228,7 @@ impl PublicationAssembly {
         let mut placements = Vec::new();
         let mut revisions = BTreeMap::new();
         let mut occurrences = occurrences.into_iter();
-        fn references(
-            property: &Property,
-            catalog: &PublicationCatalog,
-            sources: &mut Vec<ResourceRef>,
-        ) -> Result<()> {
-            match property {
-                Property::Resource(reference) => sources.push(reference.clone()),
-                Property::Source(source) => {
-                    catalog.resolve(source)?;
-                    sources.push(ResourceRef::try_from(source)?);
-                }
-                Property::Excerpt(excerpt) => {
-                    catalog.resolve(&excerpt.source)?;
-                    sources.push(ResourceRef::try_from(&excerpt.source)?);
-                }
-                Property::List(values) => {
-                    for value in values {
-                        references(value, catalog, sources)?;
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-        fn revision(
-            catalog: &PublicationCatalog,
-            source: &ResourceRef,
-        ) -> Result<ResourceRevision> {
-            let entry = catalog.resolve_resource(source)?;
-            if entry.descriptor().title.trim().is_empty() {
-                return Err(crate::Diagnostic::new(
-                    crate::Code::InvalidSource,
-                    crate::Stage::Resolution,
-                    "selected resource requires a title",
-                ));
-            }
-            if entry.original_url().is_none() {
-                return Err(crate::Diagnostic::new(
-                    crate::Code::UnsafeUrl,
-                    crate::Stage::Resolution,
-                    "selected resource requires an original URL mapping",
-                ));
-            }
-            Ok(ResourceRevision {
-                id: source.id.clone(),
-                source: entry.source().clone(),
-                record_digest: entry.descriptor().revision.clone(),
-            })
-        }
-        fn visit(
-            call: &ComponentCall,
-            catalog: &PublicationCatalog,
-            occurrences: &mut impl Iterator<Item = Occurrence>,
-            placements: &mut Vec<Placement>,
-            revisions: &mut BTreeMap<ResourceId, ResourceRevision>,
-            publication: &str,
-        ) -> Result<()> {
-            let occurrence = occurrences
-                .next()
-                .expect("validated traversal is unchanged");
-            let mut sources = Vec::new();
-            for property in call.properties.values() {
-                references(property, catalog, &mut sources)
-                    .map_err(|e| e.at(publication, &occurrence.path))?;
-            }
-            for source in &sources {
-                let resolved =
-                    revision(catalog, source).map_err(|e| e.at(publication, &occurrence.path))?;
-                revisions.entry(source.id.clone()).or_insert(resolved);
-            }
-            placements.push(Placement {
-                occurrence,
-                sources,
-            });
-            for children in call.slots.values() {
-                for child in &children.0 {
-                    visit(
-                        child,
-                        catalog,
-                        occurrences,
-                        placements,
-                        revisions,
-                        publication,
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        visit(
+        visit_placements(
             &spec.root,
             &catalog,
             &mut occurrences,
@@ -142,85 +236,14 @@ impl PublicationAssembly {
             &mut revisions,
             &spec.metadata.id.0,
         )?;
-        let sources: Vec<_> = revisions.into_values().collect();
         let mut excerpts = BTreeMap::new();
-        fn resolve_excerpts(
-            call: &ComponentCall,
-            catalog: &PublicationCatalog,
-            registry: &ComponentRegistry,
-            excerpts: &mut BTreeMap<(String, Option<String>), crate::ResolvedExcerpt>,
-        ) -> Result<()> {
-            fn property(
-                value: &Property,
-                catalog: &PublicationCatalog,
-                registry: &ComponentRegistry,
-                excerpts: &mut BTreeMap<(String, Option<String>), crate::ResolvedExcerpt>,
-            ) -> Result<()> {
-                match value {
-                    Property::Excerpt(reference) => {
-                        let key = (reference.source.id.0.clone(), reference.section.clone());
-                        if let std::collections::btree_map::Entry::Vacant(entry) =
-                            excerpts.entry(key)
-                        {
-                            entry.insert(crate::excerpt::resolve_excerpt(
-                                catalog, reference, registry,
-                            )?);
-                        }
-                    }
-                    Property::List(values) => {
-                        for value in values {
-                            property(value, catalog, registry, excerpts)?;
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-            for value in call.properties.values() {
-                property(value, catalog, registry, excerpts)?;
-            }
-            for children in call.slots.values() {
-                for child in &children.0 {
-                    resolve_excerpts(child, catalog, registry, excerpts)?;
-                }
-            }
-            Ok(())
-        }
         resolve_excerpts(&spec.root, &catalog, registry, &mut excerpts)
             .map_err(|e| e.at(&spec.metadata.id.0, "root"))?;
-        let mut sources: BTreeMap<_, _> = sources.into_iter().map(|s| (s.id.clone(), s)).collect();
-        for excerpt in excerpts.values() {
-            for id in &excerpt.linked_sources {
-                let reference = ResourceRef::local(id)?;
-                sources
-                    .entry(reference.id.clone())
-                    .or_insert(revision(&catalog, &reference)?);
-            }
-        }
-        let sources: Vec<_> = sources.into_values().collect();
-        let mut components: BTreeSet<_> = placements
-            .iter()
-            .map(|p| p.occurrence.component.clone())
-            .collect();
-        for excerpt in excerpts.values() {
-            components.extend(excerpt.semantic_components.iter().cloned());
-        }
-        let schemas = components
-            .iter()
-            .map(|key| registry.schema(key))
-            .collect::<Result<Vec<_>>>()?;
-        let composition_fingerprint = fingerprint(
-            "resource-composition/v1",
-            &(
-                &spec,
-                &placements,
-                sources
-                    .iter()
-                    .map(|s| (&s.id, &s.record_digest))
-                    .collect::<Vec<_>>(),
-                schemas,
-            ),
-        )?;
+        include_excerpt_sources(&mut revisions, &excerpts, &catalog)?;
+        let sources: Vec<_> = revisions.into_values().collect();
+        let components = resolved_components(&placements, &excerpts);
+        let composition_fingerprint =
+            composition_fingerprint(&spec, &placements, &sources, &components, registry)?;
         Ok(Self {
             spec,
             catalog,
@@ -349,26 +372,14 @@ pub struct OutputFile {
 impl PublicationManifest {
     pub fn record_inputs(&mut self, inputs: BTreeMap<String, String>) -> Result<()> {
         for (name, digest) in &inputs {
-            if name.is_empty()
-                || name.starts_with('/')
-                || name.contains('\\')
-                || name.contains(':')
-                || name.chars().any(char::is_control)
-                || name
-                    .split('/')
-                    .any(|part| part.is_empty() || part == "." || part == "..")
-            {
+            if !crate::resources::valid_logical_path(name) {
                 return Err(crate::Diagnostic::new(
                     crate::Code::UnsafeUrl,
                     crate::Stage::Presentation,
                     "manifest input names must be logical relative paths",
                 ));
             }
-            if digest.len() != 64
-                || !digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            {
+            if !crate::resources::valid_sha256(digest) {
                 return Err(crate::Diagnostic::new(
                     crate::Code::InvalidProperty,
                     crate::Stage::Presentation,

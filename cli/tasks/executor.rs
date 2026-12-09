@@ -1,16 +1,16 @@
 //! Executes individual pipeline operations using the current runtime context.
 
 use super::{
-    ExecutionOptions, RuntimeArtifact, copy_static, css, load_runtime_sources, org, pattern_base,
-    receipt,
+    ExecutionOptions, RuntimeArtifact, TextSourceKind, copy_static, css, load_runtime_sources, org,
+    pattern_base, receipt,
 };
 use crate::project::Project;
 use crate::util::fs::load_files;
 use anyhow::{Context, Error};
 use berlin_content::DocumentCollection;
-use berlin_core::{NodeId, Operation, PipelineNode};
+use berlin_core::{ArtifactKind, NodeId, Operation, PipelineNode};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) struct NodeExecutor<'a> {
     pub(super) consumed_inputs: &'a mut Vec<receipt::ConsumedInput>,
@@ -27,160 +27,224 @@ impl<'a> NodeExecutor<'a> {
         &mut self,
         node: &PipelineNode,
     ) -> Result<Option<RuntimeArtifact>, Error> {
-        let expected = node.operation.signature().inputs.len();
-        if node.dependencies.len() != expected {
-            anyhow::bail!(
-                "pipeline node '{}' expects {expected} inputs, found {}",
-                node.id,
-                node.dependencies.len()
-            );
+        let signature = node.operation.signature();
+        validate_input_count(node, signature.inputs.len())?;
+        if let Some(pattern) = node.operation.source_pattern() {
+            return self.load_source(signature.output, pattern);
         }
-        match &node.operation {
-            Operation::AssembleCatalog { options, .. } => {
-                let mut documents = Vec::new();
-                let mut resources = Vec::new();
-                for dependency in &node.dependencies {
-                    match self
-                        .artifacts
-                        .get(dependency)
-                        .context("missing catalog input")?
-                    {
-                        RuntimeArtifact::Documents(batch) => documents.push(batch.clone()),
-                        RuntimeArtifact::ExternalResources(batch) => resources.push(batch.clone()),
-                        _ => anyhow::bail!("catalog accepts only typed document/resource batches"),
-                    }
-                }
-                let resources = berlin_publication::ExternalResourceCollection::merge(
-                    &resources,
-                    &options.resource_limits,
-                    &options.limits,
-                )?;
-                let catalog = berlin_publication::PublicationCatalog::with_document_batches(
-                    documents,
-                    resources,
-                    options.as_ref().clone(),
-                    Default::default(),
-                )?;
-                Ok(Some(RuntimeArtifact::Catalog(catalog)))
+        if signature.writes_output {
+            self.write_output(node)
+        } else {
+            self.transform(node)
+        }
+    }
+
+    fn load_source(
+        &self,
+        output: ArtifactKind,
+        pattern: &str,
+    ) -> Result<Option<RuntimeArtifact>, Error> {
+        let artifact = match output {
+            ArtifactKind::LatexSources => {
+                RuntimeArtifact::LatexSources(super::paper::load(self.project, pattern)?)
             }
-            Operation::Compose { composer } => {
-                let catalog = self.input(node, 0, |a| match a {
-                    RuntimeArtifact::Catalog(c) => Some(c),
-                    _ => None,
-                })?;
-                let composed = self
-                    .program
-                    .compose(composer, catalog.clone())
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                Ok(Some(RuntimeArtifact::Composed(composed)))
-            }
-            Operation::RenderHtml {
-                config,
-                asset_mounts,
-            } => {
-                let composed = self.input(node, 0, |a| match a {
-                    RuntimeArtifact::Composed(c) => Some(c),
-                    _ => None,
-                })?;
-                let mut assets = Vec::new();
-                let mut bytes = 0usize;
-                for (index, mount) in asset_mounts.iter().enumerate() {
-                    let (root, snapshot) = self.input(node, index + 1, |a| match a {
-                        RuntimeArtifact::StaticSources {
-                            source_root,
-                            snapshot,
-                            ..
-                        } => Some((source_root, snapshot)),
-                        _ => None,
-                    })?;
-                    for input in snapshot.iter() {
-                        bytes = bytes
-                            .checked_add(input.bytes.len())
-                            .context("asset byte count overflow")?;
-                        if bytes > composed.catalog().limits().fragment_bytes {
-                            anyhow::bail!("HTML asset snapshot byte limit exceeded");
-                        }
-                        let path = root.join(&input.relative);
-                        self.consumed_inputs.push(receipt::ConsumedInput::new(
-                            path,
-                            format!("assets/{mount}/{}", input.relative.to_string_lossy()),
-                            &input.bytes,
-                        ));
-                        assets.push((Path::new(mount).join(&input.relative), input.bytes.clone()));
-                    }
-                }
-                match composed {
-                    berlin_publication::ComposedArtifact::Single(assembly) => {
-                        super::composed::website(
-                            self.project,
-                            assembly,
-                            config,
-                            &self.output_root.join(output_path(node)?),
-                            self.options,
-                            self.consumed_inputs,
-                            &assets,
-                        )?
-                    }
-                    berlin_publication::ComposedArtifact::Site(assembly) => super::composed::site(
-                        self.project,
-                        assembly,
-                        config,
-                        &self.output_root.join(output_path(node)?),
-                        self.options,
-                        self.consumed_inputs,
-                        &assets,
-                    )?,
-                }
-                Ok(None)
-            }
-            Operation::RenderText { config } => {
-                let composed = self.input(node, 0, |a| match a {
-                    RuntimeArtifact::Composed(c) => Some(c),
-                    _ => None,
-                })?;
-                let warnings = super::composed::text(
-                    composed.single()?,
-                    config,
-                    &self.output_root.join(output_path(node)?),
-                    self.options.dry_run,
-                    self.consumed_inputs,
-                )?;
-                for warning in warnings {
-                    let berlin_document_linkedin::LinkedInDraftDiagnostic::CharacterLimitExceeded {
-                        limit,
-                        actual,
-                    } = warning;
-                    self.diagnostics.push(receipt::Diagnostic{node:node.id.to_string(),content_id:String::new(),code:"character_limit_exceeded".into(),message:format!("LinkedIn draft has {actual} characters; limit is {limit}. Full draft retained.")});
-                }
-                Ok(None)
-            }
-            Operation::LoadLatex { pattern } => Ok(Some(RuntimeArtifact::LatexSources(
-                super::paper::load(self.project, pattern)?,
-            ))),
-            Operation::CompilePapers { url_prefix } => self.compile_papers(node, url_prefix),
-            Operation::CompileDiagrams { engine } => self.compile_diagrams(node, *engine),
-            Operation::LoadOrg { pattern } => Ok(Some(RuntimeArtifact::OrgSources(
-                load_runtime_sources(self.project, pattern)?,
-            ))),
-            Operation::LoadMarkdown { pattern } => Ok(Some(RuntimeArtifact::MarkdownSources(
-                load_runtime_sources(self.project, pattern)?,
-            ))),
-            Operation::LoadData { pattern } => Ok(Some(RuntimeArtifact::DataSources(
+            ArtifactKind::DataSources => RuntimeArtifact::text(
+                TextSourceKind::Data,
                 super::load_runtime_data(self.project, pattern)?,
-            ))),
-            Operation::LoadCss { pattern } => Ok(Some(RuntimeArtifact::CssSources(
-                load_runtime_sources(self.project, pattern)?,
-            ))),
+            ),
+            ArtifactKind::StaticAssets => return self.load_assets(pattern),
+            _ => self.load_text_sources(output, pattern)?,
+        };
+        Ok(Some(artifact))
+    }
+
+    fn load_text_sources(
+        &self,
+        output: ArtifactKind,
+        pattern: &str,
+    ) -> Result<RuntimeArtifact, Error> {
+        let sources = load_runtime_sources(self.project, pattern)?;
+        Ok(match output {
+            ArtifactKind::OrgSources => RuntimeArtifact::text(TextSourceKind::Org, sources),
+            ArtifactKind::MarkdownSources => {
+                RuntimeArtifact::text(TextSourceKind::Markdown, sources)
+            }
+            ArtifactKind::CssSources => RuntimeArtifact::text(TextSourceKind::Css, sources),
+            _ => unreachable!("text source operation must produce a text batch"),
+        })
+    }
+
+    fn transform(&self, node: &PipelineNode) -> Result<Option<RuntimeArtifact>, Error> {
+        match &node.operation {
+            Operation::AssembleCatalog { options, .. } => self.assemble_catalog(node, options),
+            Operation::Compose { composer } => self.compose(node, composer),
             Operation::ParseMarkdown => self.parse_markdown(node),
             Operation::ParseDocuments => self.parse_documents(node),
             Operation::MergeDocuments => self.merge_documents(node),
             Operation::ParseResources { namespace } => self.parse_resources(node, namespace),
             Operation::MapDocuments { mapper } => self.map_documents(node, mapper),
+            _ => unreachable!("operation must transform an artifact"),
+        }
+    }
+
+    fn write_output(&mut self, node: &PipelineNode) -> Result<Option<RuntimeArtifact>, Error> {
+        match &node.operation {
+            Operation::RenderHtml {
+                config,
+                asset_mounts,
+            } => self.render_html(node, config, asset_mounts),
+            Operation::RenderText { config } => self.render_text(node, config),
+            Operation::CompilePapers { url_prefix } => self.compile_papers(node, url_prefix),
+            Operation::CompileDiagrams { engine } => self.compile_diagrams(node, *engine),
             Operation::CompileCss => self.compile_css(node),
-            Operation::LoadAssets { pattern } => self.load_assets(pattern),
             Operation::CopyAssets => self.copy_assets(node),
             Operation::ExportOrg { backend, section } => self.export_org(node, backend, section),
+            _ => unreachable!("operation must write an output"),
         }
+    }
+
+    fn assemble_catalog(
+        &self,
+        node: &PipelineNode,
+        options: &berlin_publication::PublicationOptions,
+    ) -> Result<Option<RuntimeArtifact>, Error> {
+        let mut documents = Vec::new();
+        let mut resources = Vec::new();
+        for dependency in &node.dependencies {
+            match self
+                .artifacts
+                .get(dependency)
+                .context("missing catalog input")?
+            {
+                RuntimeArtifact::Documents(batch) => documents.push(batch.clone()),
+                RuntimeArtifact::ExternalResources(batch) => resources.push(batch.clone()),
+                _ => anyhow::bail!("catalog accepts only typed document/resource batches"),
+            }
+        }
+        let resources = berlin_publication::ExternalResourceCollection::merge(
+            &resources,
+            &options.resource_limits,
+            &options.limits,
+        )?;
+        let catalog = berlin_publication::PublicationCatalog::with_document_batches(
+            documents,
+            resources,
+            options.clone(),
+            Default::default(),
+        )?;
+        Ok(Some(RuntimeArtifact::Catalog(catalog)))
+    }
+
+    fn compose(
+        &self,
+        node: &PipelineNode,
+        composer: &berlin_core::Composer,
+    ) -> Result<Option<RuntimeArtifact>, Error> {
+        let catalog = self.input(node, 0, |artifact| match artifact {
+            RuntimeArtifact::Catalog(catalog) => Some(catalog),
+            _ => None,
+        })?;
+        let composed = self
+            .program
+            .compose(composer, catalog.clone())
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        Ok(Some(RuntimeArtifact::Composed(composed)))
+    }
+
+    fn composed(
+        &self,
+        node: &PipelineNode,
+    ) -> Result<&'a berlin_publication::ComposedArtifact, Error> {
+        self.input(node, 0, |artifact| match artifact {
+            RuntimeArtifact::Composed(composed) => Some(composed),
+            _ => None,
+        })
+    }
+
+    fn render_html(
+        &mut self,
+        node: &PipelineNode,
+        config: &berlin_core::WebsiteConfig,
+        asset_mounts: &[String],
+    ) -> Result<Option<RuntimeArtifact>, Error> {
+        let composed = self.composed(node)?;
+        let assets = self.capture_html_assets(
+            node,
+            asset_mounts,
+            composed.catalog().limits().fragment_bytes,
+        )?;
+        let output = self.output_root.join(output_path(node)?);
+        match composed {
+            berlin_publication::ComposedArtifact::Single(assembly) => super::composed::website(
+                self.project,
+                assembly,
+                config,
+                &output,
+                self.options,
+                self.consumed_inputs,
+                &assets,
+            )?,
+            berlin_publication::ComposedArtifact::Site(assembly) => super::composed::site(
+                self.project,
+                assembly,
+                config,
+                &output,
+                self.options,
+                self.consumed_inputs,
+                &assets,
+            )?,
+        }
+        Ok(None)
+    }
+
+    fn capture_html_assets(
+        &mut self,
+        node: &PipelineNode,
+        mounts: &[String],
+        limit: usize,
+    ) -> Result<Vec<(PathBuf, Vec<u8>)>, Error> {
+        let mut assets = Vec::new();
+        let mut bytes = 0usize;
+        for (index, mount) in mounts.iter().enumerate() {
+            let (root, snapshot) = self.input(node, index + 1, |artifact| match artifact {
+                RuntimeArtifact::StaticSources {
+                    source_root,
+                    snapshot,
+                } => Some((source_root, snapshot)),
+                _ => None,
+            })?;
+            for input in snapshot.iter() {
+                bytes = charge_asset(bytes, input.bytes.len(), limit)?;
+                self.consumed_inputs.push(receipt::ConsumedInput::new(
+                    root.join(&input.relative),
+                    format!("assets/{mount}/{}", input.relative.to_string_lossy()),
+                    &input.bytes,
+                ));
+                assets.push((Path::new(mount).join(&input.relative), input.bytes.clone()));
+            }
+        }
+        Ok(assets)
+    }
+
+    fn render_text(
+        &mut self,
+        node: &PipelineNode,
+        config: &berlin_publication::TextConfig,
+    ) -> Result<Option<RuntimeArtifact>, Error> {
+        let composed = self.composed(node)?;
+        let warnings = super::composed::text(
+            composed.single()?,
+            config,
+            &self.output_root.join(output_path(node)?),
+            self.options.dry_run,
+            self.consumed_inputs,
+        )?;
+        self.diagnostics.extend(
+            warnings
+                .into_iter()
+                .map(|warning| text_diagnostic(node, warning)),
+        );
+        Ok(None)
     }
 
     fn input<T>(
@@ -193,9 +257,8 @@ impl<'a> NodeExecutor<'a> {
     }
 
     fn parse_markdown(&self, node: &PipelineNode) -> Result<Option<RuntimeArtifact>, Error> {
-        let sources = self.input(node, 0, |artifact| match artifact {
-            RuntimeArtifact::MarkdownSources(sources) => Some(sources),
-            _ => None,
+        let sources = self.input(node, 0, |artifact| {
+            artifact.text_inputs(TextSourceKind::Markdown)
         })?;
         let parser = markdown::Parser::new();
         let documents = DocumentCollection::new(
@@ -216,9 +279,8 @@ impl<'a> NodeExecutor<'a> {
         node: &PipelineNode,
         namespace: &str,
     ) -> Result<Option<RuntimeArtifact>, Error> {
-        let sources = self.input(node, 0, |artifact| match artifact {
-            RuntimeArtifact::DataSources(sources) => Some(sources),
-            _ => None,
+        let sources = self.input(node, 0, |artifact| {
+            artifact.text_inputs(TextSourceKind::Data)
         })?;
         let limits = berlin_publication::ResourceLimits::default();
         let inputs = sources
@@ -252,9 +314,8 @@ impl<'a> NodeExecutor<'a> {
         node: &PipelineNode,
         engine: berlin_core::TexEngine,
     ) -> Result<Option<RuntimeArtifact>, Error> {
-        let sources = self.input(node, 0, |artifact| match artifact {
-            RuntimeArtifact::DataSources(sources) => Some(sources),
-            _ => None,
+        let sources = self.input(node, 0, |artifact| {
+            artifact.text_inputs(TextSourceKind::Data)
         })?;
         let inputs = self.input(node, 1, |artifact| match artifact {
             RuntimeArtifact::StaticSources { snapshot, .. } => Some(snapshot),
@@ -262,38 +323,51 @@ impl<'a> NodeExecutor<'a> {
         })?;
         let output = output_path(node)?;
         let names = super::graphics::output_names(sources)?;
-        let mut generated = Vec::new();
-        if self.options.dry_run {
+        let generated = if self.options.dry_run {
             println!(
                 "would compile {} diagram(s) -> {}",
                 sources.len(),
                 output.display()
             );
+            Vec::new()
         } else {
-            if !self.options.allow_tex {
-                anyhow::bail!("diagram compilation requires --allow-tex");
-            }
-            let output = self.output_root.join(output);
-            std::fs::create_dir_all(&output)?;
-            for (source, name) in sources.iter().zip(names) {
-                let svg = super::graphics::render(
-                    &source.text,
-                    inputs,
-                    engine,
-                    self.project.root(),
-                    self.options.no_cache,
-                )?;
-                std::fs::write(output.join(&name), &svg)?;
-                generated.push(super::graphics::Input {
-                    relative: name.into(),
-                    bytes: svg,
-                });
-            }
-        }
+            self.render_diagrams(sources, inputs, names, output, engine)?
+        };
         Ok(Some(RuntimeArtifact::StaticSources {
             source_root: self.project.root().join(output),
             snapshot: std::sync::Arc::new(generated),
         }))
+    }
+
+    fn render_diagrams(
+        &self,
+        sources: &[super::SourceFile],
+        inputs: &[super::graphics::Input],
+        names: Vec<String>,
+        output: &Path,
+        engine: berlin_core::TexEngine,
+    ) -> Result<Vec<super::graphics::Input>, Error> {
+        if !self.options.allow_tex {
+            anyhow::bail!("diagram compilation requires --allow-tex");
+        }
+        let output = self.output_root.join(output);
+        std::fs::create_dir_all(&output)?;
+        let mut generated = Vec::new();
+        for (source, name) in sources.iter().zip(names) {
+            let svg = super::graphics::render(
+                &source.text,
+                inputs,
+                engine,
+                self.project.root(),
+                self.options.no_cache,
+            )?;
+            std::fs::write(output.join(&name), &svg)?;
+            generated.push(super::graphics::Input {
+                relative: name.into(),
+                bytes: svg,
+            });
+        }
+        Ok(generated)
     }
 
     fn compile_papers(
@@ -329,9 +403,8 @@ impl<'a> NodeExecutor<'a> {
     }
 
     fn parse_documents(&self, node: &PipelineNode) -> Result<Option<RuntimeArtifact>, Error> {
-        let sources = self.input(node, 0, |artifact| match artifact {
-            RuntimeArtifact::DataSources(sources) => Some(sources),
-            _ => None,
+        let sources = self.input(node, 0, |artifact| {
+            artifact.text_inputs(TextSourceKind::Data)
         })?;
         if sources.is_empty() {
             anyhow::bail!("ParseDocuments matched no semantic document files");
@@ -383,12 +456,11 @@ impl<'a> NodeExecutor<'a> {
     }
 
     fn compile_css(&mut self, node: &PipelineNode) -> Result<Option<RuntimeArtifact>, Error> {
-        let sources = self.input(node, 0, |artifact| match artifact {
-            RuntimeArtifact::CssSources(sources) => Some(sources),
-            _ => None,
+        let sources = self.input(node, 0, |artifact| {
+            artifact.text_inputs(TextSourceKind::Css)
         })?;
         let output = output_path(node)?;
-        let [source] = sources.as_slice() else {
+        let [source] = sources else {
             anyhow::bail!(
                 "CompileCss expects exactly one root stylesheet, found {}",
                 sources.len()
@@ -466,28 +538,67 @@ impl<'a> NodeExecutor<'a> {
         backend: &str,
         section: &str,
     ) -> Result<Option<RuntimeArtifact>, Error> {
-        let sources = self.input(node, 0, |artifact| match artifact {
-            RuntimeArtifact::OrgSources(sources) => Some(sources),
-            _ => None,
+        let sources = self.input(node, 0, |artifact| {
+            artifact.text_inputs(TextSourceKind::Org)
         })?;
         let paths = sources
             .iter()
             .map(|source| source.path.clone())
             .collect::<Vec<_>>();
         let output = output_path(node)?;
-        Ok(Some(RuntimeArtifact::MarkdownSources(org::export(
-            self.project,
-            self.output_root,
-            &paths,
-            output,
-            org::ExportOptions {
-                backend,
-                section,
-                dry_run: self.options.dry_run,
-                captured: Some(sources),
-            },
-            self.consumed_inputs,
-        )?)))
+        Ok(Some(RuntimeArtifact::text(
+            TextSourceKind::Markdown,
+            org::export(
+                self.project,
+                self.output_root,
+                &paths,
+                output,
+                org::ExportOptions {
+                    backend,
+                    section,
+                    dry_run: self.options.dry_run,
+                    captured: Some(sources),
+                },
+                self.consumed_inputs,
+            )?,
+        )))
+    }
+}
+
+fn validate_input_count(node: &PipelineNode, expected: usize) -> Result<(), Error> {
+    if node.dependencies.len() != expected {
+        anyhow::bail!(
+            "pipeline node '{}' expects {expected} inputs, found {}",
+            node.id,
+            node.dependencies.len(),
+        );
+    }
+    Ok(())
+}
+
+fn charge_asset(previous: usize, added: usize, limit: usize) -> Result<usize, Error> {
+    let bytes = previous
+        .checked_add(added)
+        .context("asset byte count overflow")?;
+    if bytes > limit {
+        anyhow::bail!("HTML asset snapshot byte limit exceeded");
+    }
+    Ok(bytes)
+}
+
+fn text_diagnostic(
+    node: &PipelineNode,
+    warning: berlin_document_linkedin::LinkedInDraftDiagnostic,
+) -> receipt::Diagnostic {
+    let berlin_document_linkedin::LinkedInDraftDiagnostic::CharacterLimitExceeded { limit, actual } =
+        warning;
+    receipt::Diagnostic {
+        node: node.id.to_string(),
+        content_id: String::new(),
+        code: "character_limit_exceeded".into(),
+        message: format!(
+            "LinkedIn draft has {actual} characters; limit is {limit}. Full draft retained."
+        ),
     }
 }
 

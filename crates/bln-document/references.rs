@@ -82,41 +82,15 @@ pub(super) fn visit_passages<'a>(
     visitor: &mut impl FnMut(&'a [Inline], Option<&'a ComponentId>),
 ) {
     for block in blocks {
-        match block {
-            Block::Paragraph { content } | Block::Heading { content, .. } => {
-                visitor(content, section)
-            }
-            Block::Section {
-                id, title, blocks, ..
-            } => {
-                visitor(title, Some(id));
-                visit_passages(blocks, Some(id), visitor);
-            }
-            Block::Component { blocks, .. }
-            | Block::BlockQuote { blocks }
-            | Block::FootnoteDefinition { blocks, .. } => visit_passages(blocks, section, visitor),
-            Block::List(list) => {
-                for item in &list.items {
-                    visit_passages(&item.blocks, section, visitor);
-                }
-            }
-            Block::Table(table) => {
-                for row in &table.rows {
-                    for cell in &row.cells {
-                        visitor(cell, section);
-                    }
-                }
-            }
-            Block::Code(code) => {
-                if let Some(caption) = &code.caption {
-                    visitor(caption, section);
-                }
-            }
-            Block::Math { .. }
-            | Block::Equation(_)
-            | Block::Figure(_)
-            | Block::Html { .. }
-            | Block::ThematicBreak => {}
+        let section = match block {
+            Block::Section { id, .. } => Some(id),
+            _ => section,
+        };
+        for passage in block.inline_passages() {
+            visitor(passage, section);
+        }
+        for children in block.child_blocks() {
+            visit_passages(children, section, visitor);
         }
     }
 }

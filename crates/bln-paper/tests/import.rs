@@ -102,6 +102,94 @@ fn rejects_unknown_nodes_raw_content_and_incompatible_api_versions() {
 }
 
 #[test]
+fn figured_paper_uses_prepared_image_and_preserves_its_numbered_caption() {
+    let mut ast: Value = serde_json::from_str(AST).unwrap();
+    let figure = json!({
+        "t": "Figure",
+        "c": [
+            ["fig:example", [], []],
+            [null, [{"t":"Plain","c":[{"t":"Str","c":"Synthetic figure"}]}]],
+            [{"t":"Plain","c":[{"t":"Image","c":[["",[],[["width","50%"]]],[],["/papers/assets/example.svg",""]]}]}]
+        ]
+    });
+    ast["blocks"].as_array_mut().unwrap().push(figure);
+    let aux = format!("{AUX}\n{}", r"\newlabel{fig:example}{{2}{1}{}{figure.2}{}}");
+    let document = import(&ast, &aux).unwrap();
+    let html = berlin_document_html::Renderer::default()
+        .render(&document)
+        .unwrap();
+    assert!(html.as_str().contains("id=\"fig:example\""));
+    assert!(html.as_str().contains("src=\"/papers/assets/example.svg\""));
+    assert!(html.as_str().contains("alt=\"Synthetic figure\""));
+    assert!(html.as_str().contains("Figure 2. Synthetic figure"));
+}
+
+#[test]
+fn compiled_bibliography_preserves_items_and_expands_spacing() {
+    let source = r"
+        \begin{thebibliography}{2}
+        \bibitem[Example]{one} First.\newblock More.
+        \bibitem{two} Second.
+        \end{thebibliography}
+    ";
+    assert_eq!(
+        berlin_paper::bibtex_entries(source).unwrap(),
+        [
+            ("one".into(), "First.  More.".into()),
+            ("two".into(), "Second.".into())
+        ]
+    );
+    assert!(berlin_paper::bibtex_entries(r"\begin{thebibliography}{1} \bibitem{x} Rest.").is_err());
+}
+
+#[test]
+fn optional_tex_argument_retains_grouped_and_escaped_closing_brackets() {
+    let input = r" [{quoted]} \] end] {body}";
+    assert_eq!(
+        berlin_paper::tex::optional(input).unwrap(),
+        (Some(r"{quoted]} \] end"), " {body}")
+    );
+    assert!(berlin_paper::tex::optional("[missing close").is_err());
+}
+
+#[test]
+fn standard_pandoc_blocks_keep_code_lists_and_external_links() {
+    let mut ast: Value = serde_json::from_str(AST).unwrap();
+    ast["meta"]["title"] = json!({"t":"MetaString","c":"Portable typesetting"});
+    let inline = json!({"t":"Span","c":[["",[],[["entry-spacing","0"]]],[{
+        "t":"Link","c":[["",[],[]],[{"t":"Code","c":[["",[],[]],"Example"]}],
+          ["https://example.invalid/","Fixture"]]
+    }]]});
+    let paragraph = json!({"t":"Para","c":[inline]});
+    ast["blocks"].as_array_mut().unwrap().extend([
+        json!({"t":"CodeBlock","c":[["",[],[]],"let value = 2;"]}),
+        json!({"t":"OrderedList","c":[[2,{"t":"Decimal"},{"t":"Period"}],[[paragraph]]]}),
+    ]);
+    let document = import(&ast, AUX).unwrap();
+    let html = berlin_document_html::Renderer::default()
+        .render(&document)
+        .unwrap();
+    assert!(html.as_str().contains("let value = 2;"));
+    assert!(html.as_str().contains("start=\"2\""));
+    assert!(html.as_str().contains("href=\"https://example.invalid/\""));
+}
+
+#[test]
+fn preamble_accepts_literal_macros_and_tikz_libraries() {
+    let preamble = r"\documentclass[11pt]{article}
+        \usepackage{hyperref}
+        \usetikzlibrary{decorations.pathreplacing, fit}
+        \newcommand{\model}[1]{x#1}
+        \begin{document}
+        Text
+        \end{document}";
+    let details = berlin_paper::inspect_source(preamble).unwrap();
+    assert_eq!(details.tikz_libraries, ["decorations.pathreplacing", "fit"]);
+    assert_eq!(details.macros.trim(), r"\newcommand{\model}[1]{x#1}");
+    assert!(berlin_paper::inspect_source(&preamble.replace("[1]", "[10]")).is_err());
+}
+
+#[test]
 fn requires_every_compiled_label_and_bibliography_entry_to_survive() {
     let ast: Value = serde_json::from_str(AST).unwrap();
     let extra = format!("{AUX}\n\\newlabel{{missing}}{{{{3}}{{1}}{{Missing}}{{section.3}}{{}}}}\n");

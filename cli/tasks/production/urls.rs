@@ -28,38 +28,53 @@ impl ProductionSite<'_> {
         owner: &str,
     ) -> Result<Option<LocalReference>, Error> {
         let value = value.trim();
+        let Some(mut url) = self.resolve_web_url(value, owner)? else {
+            return Ok(None);
+        };
+        if url.path() == self.base.path().trim_end_matches('/') {
+            url.set_path(self.base.path());
+        }
+        let declared_original = self.is_declared_original(&url);
+        if declared_original && !url.path().starts_with(self.base.path()) {
+            return Ok(None);
+        }
+        let path = self.site_path(&url, owner, value)?;
+        if self.known.contains(&path) {
+            return Ok(Some(LocalReference { path, url }));
+        }
+        if declared_original {
+            return Ok(None);
+        }
+        bail!("Missing local destination in {owner}: {value} ({path})");
+    }
+
+    fn resolve_web_url(&self, value: &str, owner: &str) -> Result<Option<Url>, Error> {
         let page = self.page_url(owner)?;
-        // An authored /path is site-root relative. Already-prefixed paths must
-        // not gain the repository prefix a second time.
-        let mut url = if value.starts_with('/')
-            && !value.starts_with("//")
-            && !value.starts_with(self.base.path())
-            && value.split(['?', '#']).next() != Some(self.base.path().trim_end_matches('/'))
-        {
+        let url = if self.authored_site_path(value) {
             self.base.join(value.trim_start_matches('/'))?
         } else {
             page.join(value)?
         };
-        match url.scheme() {
-            "data" | "mailto" | "tel" => return Ok(None),
-            "http" | "https" => {}
-            _ => bail!("Unsafe URL in {owner}: {value}"),
-        }
-        if url.host_str().is_some_and(is_preview_host) || url.path().contains("/__berlin/") {
-            bail!("Preview URL in {owner}: {value}");
-        }
-        if url.origin() != self.base.origin() {
-            return Ok(None);
-        }
-        if url.path() == self.base.path().trim_end_matches('/') {
-            url.set_path(self.base.path());
-        }
+        let inside = web_reference(&url, owner, value)? && url.origin() == self.base.origin();
+        Ok(inside.then_some(url))
+    }
+
+    fn authored_site_path(&self, value: &str) -> bool {
+        // Already-prefixed paths must not gain the repository prefix twice.
+        let base = self.base.path();
+        value.starts_with('/')
+            && !value.starts_with("//")
+            && !value.starts_with(base)
+            && value.split(['?', '#']).next() != Some(base.trim_end_matches('/'))
+    }
+
+    fn is_declared_original(&self, url: &Url) -> bool {
         let mut without_fragment = url.clone();
         without_fragment.set_fragment(None);
-        let declared_original = self.outbound.contains(without_fragment.as_str());
-        if declared_original && !url.path().starts_with(self.base.path()) {
-            return Ok(None);
-        }
+        self.outbound.contains(without_fragment.as_str())
+    }
+
+    fn site_path(&self, url: &Url, owner: &str, value: &str) -> Result<String, Error> {
         let path = url
             .path()
             .strip_prefix(self.base.path())
@@ -68,37 +83,14 @@ impl ProductionSite<'_> {
         if path.is_empty() || path.ends_with('/') {
             path.push_str("index.html");
         }
-        if !self.known.contains(&path) {
-            if declared_original {
-                return Ok(None);
-            }
-            bail!("Missing local destination in {owner}: {value} ({path})");
-        }
-        Ok(Some(LocalReference { path, url }))
+        Ok(path)
     }
 
     pub(super) fn reference(&mut self, value: &str, owner: &str) -> Result<String, Error> {
         let Some(mut reference) = self.local_reference(value, owner)? else {
             return Ok(value.to_owned());
         };
-        if let Some(fragment) = reference
-            .url
-            .fragment()
-            .filter(|fragment| !fragment.is_empty())
-        {
-            let page = self.pages.get(&reference.path).map(|page| {
-                page.redirect
-                    .as_ref()
-                    .and_then(|target| self.pages.get(target))
-                    .unwrap_or(page)
-            });
-            let fragment = percent_decode_str(fragment).decode_utf8()?;
-            if let Some(page) = page
-                && !page.ids.contains(fragment.as_ref())
-            {
-                bail!("Missing fragment in {owner}: {}#{fragment}", reference.path);
-            }
-        }
+        self.validate_fragment(&reference, owner)?;
         if value.trim().starts_with('#') {
             return Ok(value.to_owned());
         }
@@ -122,6 +114,40 @@ impl ProductionSite<'_> {
         }
         Ok(reference.url.into())
     }
+
+    fn validate_fragment(&self, reference: &LocalReference, owner: &str) -> Result<(), Error> {
+        if let Some(fragment) = reference
+            .url
+            .fragment()
+            .filter(|fragment| !fragment.is_empty())
+        {
+            let page = self.pages.get(&reference.path).map(|page| {
+                page.redirect
+                    .as_ref()
+                    .and_then(|target| self.pages.get(target))
+                    .unwrap_or(page)
+            });
+            let fragment = percent_decode_str(fragment).decode_utf8()?;
+            if let Some(page) = page
+                && !page.ids.contains(fragment.as_ref())
+            {
+                bail!("Missing fragment in {owner}: {}#{fragment}", reference.path);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn web_reference(url: &Url, owner: &str, value: &str) -> Result<bool, Error> {
+    match url.scheme() {
+        "data" | "mailto" | "tel" => return Ok(false),
+        "http" | "https" => {}
+        _ => bail!("Unsafe URL in {owner}: {value}"),
+    }
+    if url.host_str().is_some_and(is_preview_host) || url.path().contains("/__berlin/") {
+        bail!("Preview URL in {owner}: {value}");
+    }
+    Ok(true)
 }
 
 fn is_preview_host(host: &str) -> bool {

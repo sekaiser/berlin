@@ -96,44 +96,57 @@ pub(crate) fn display(view: &View) -> String {
         ));
     }
     for record in &view.steps {
+        append_step_record(&mut lines, record);
+    }
+    append_next_step(&mut lines, view);
+    lines.push(format!(
+        "Outstanding or deferred questions: {}",
+        view.outstanding()
+    ));
+    lines.join("\n")
+}
+
+fn append_step_record(lines: &mut Vec<String>, record: &super::StepRecord) {
+    lines.push(format!(
+        "\n{}: {}",
+        record.report.step.name(),
+        record.report.summary
+    ));
+    lines.push(format!(
+        "Reviewer: {}. Limits: {}",
+        record.report.reviewer, record.report.limitations
+    ));
+    for (i, f) in record.report.findings.iter().enumerate() {
         lines.push(format!(
-            "\n{}: {}",
-            record.report.step.name(),
-            record.report.summary
+            "  {}. Lines {}–{}: {}\n     {}",
+            i + 1,
+            f.start_line,
+            f.end_line,
+            f.question,
+            f.reason
         ));
-        lines.push(format!(
-            "Reviewer: {}. Limits: {}",
-            record.report.reviewer, record.report.limitations
-        ));
-        for (i, f) in record.report.findings.iter().enumerate() {
+        for evidence in &f.evidence {
             lines.push(format!(
-                "  {}. Lines {}–{}: {}\n     {}",
-                i + 1,
-                f.start_line,
-                f.end_line,
-                f.question,
-                f.reason
+                "     Reviewer-supplied evidence ({:?}, {:?}): {} — {}",
+                evidence.method, evidence.assessment, evidence.reference, evidence.details
             ));
-            for evidence in &f.evidence {
-                lines.push(format!(
-                    "     Reviewer-supplied evidence ({:?}, {:?}): {} — {}",
-                    evidence.method, evidence.assessment, evidence.reference, evidence.details
-                ));
-            }
-            match record.responses.get(&(i + 1)) {
-                Some(r) => {
-                    lines.push(format!("     {:?}: {}", r.disposition, r.response));
-                    if let Some(evidence) = &r.evidence {
-                        lines.push(format!("     Author-supplied evidence: {evidence}"));
-                    }
-                }
-                None => lines.push("     Awaiting your response.".into()),
-            }
         }
-        if let Some(reflection) = &record.reflection {
-            lines.push(format!("Reflection: {reflection}"));
+        match record.responses.get(&(i + 1)) {
+            Some(r) => {
+                lines.push(format!("     {:?}: {}", r.disposition, r.response));
+                if let Some(evidence) = &r.evidence {
+                    lines.push(format!("     Author-supplied evidence: {evidence}"));
+                }
+            }
+            None => lines.push("     Awaiting your response.".into()),
         }
     }
+    if let Some(reflection) = &record.reflection {
+        lines.push(format!("Reflection: {reflection}"));
+    }
+}
+
+fn append_next_step(lines: &mut Vec<String>, view: &View) {
     if let Some(step) = view.current_step() {
         lines.push(format!("\nCurrent step: {}", step.name()));
         lines.extend(step.questions().map(|q| format!("  {q}")));
@@ -148,9 +161,4 @@ pub(crate) fn display(view: &View) -> String {
     } else {
         lines.push("\nReview completed. This records a dialogue, not expert certification or publication approval.".into());
     }
-    lines.push(format!(
-        "Outstanding or deferred questions: {}",
-        view.outstanding()
-    ));
-    lines.join("\n")
 }

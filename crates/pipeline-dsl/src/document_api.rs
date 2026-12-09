@@ -7,7 +7,6 @@
 use berlin_document::Block;
 use berlin_document::Document;
 use berlin_document::Inline;
-use berlin_document::ListItem;
 use rhai::Dynamic;
 use rhai::Engine;
 use rhai::EvalAltResult;
@@ -145,103 +144,78 @@ fn map_document_sections(
     mut document: ScriptDocument,
     mapper: FnPtr,
 ) -> Result<ScriptDocument, Box<EvalAltResult>> {
-    document.0.blocks = map_sections(&context, &mapper, document.0.blocks)?;
+    map_sections(&context, &mapper, &mut document.0.blocks)?;
     Ok(document)
 }
 
 fn map_sections(
     context: &NativeCallContext<'_>,
     mapper: &FnPtr,
-    blocks: Vec<Block>,
-) -> Result<Vec<Block>, Box<EvalAltResult>> {
-    blocks
-        .into_iter()
-        .map(|block| map_sections_in_block(context, mapper, block))
-        .collect()
+    blocks: &mut [Block],
+) -> Result<(), Box<EvalAltResult>> {
+    for block in blocks {
+        block
+            .child_blocks_mut()
+            .try_for_each(|children| map_sections(context, mapper, children))?;
+        map_section(context, mapper, block)?;
+    }
+    Ok(())
 }
 
-fn map_sections_in_block(
+fn map_section(
     context: &NativeCallContext<'_>,
     mapper: &FnPtr,
-    block: Block,
-) -> Result<Block, Box<EvalAltResult>> {
-    Ok(match block {
-        Block::Section {
-            id,
-            level,
-            role,
-            title,
-            blocks,
-        } => {
-            let section = ScriptSection {
-                id,
-                level,
-                role,
-                title,
-                blocks: map_sections(context, mapper, blocks)?,
-            };
-            let section = mapper.call_within_context::<ScriptSection>(context, (section,))?;
-            Block::Section {
-                id: section.id,
-                level: section.level,
-                role: section.role,
-                title: section.title,
-                blocks: section.blocks,
-            }
-        }
-        Block::BlockQuote { blocks } => Block::BlockQuote {
-            blocks: map_sections(context, mapper, blocks)?,
-        },
-        Block::List(mut list) => {
-            list.items = list
-                .items
-                .into_iter()
-                .map(|item| {
-                    Ok(ListItem {
-                        checked: item.checked,
-                        blocks: map_sections(context, mapper, item.blocks)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, Box<EvalAltResult>>>()?;
-            Block::List(list)
-        }
-        Block::FootnoteDefinition { name, blocks } => Block::FootnoteDefinition {
-            name,
-            blocks: map_sections(context, mapper, blocks)?,
-        },
-        Block::Component {
-            id,
-            name,
-            properties,
-            blocks,
-        } => Block::Component {
-            id,
-            name,
-            properties,
-            blocks: map_sections(context, mapper, blocks)?,
-        },
-        block => block,
-    })
+    block: &mut Block,
+) -> Result<(), Box<EvalAltResult>> {
+    let Block::Section {
+        id,
+        level,
+        title,
+        role,
+        blocks,
+    } = block
+    else {
+        return Ok(());
+    };
+    let section = ScriptSection {
+        id: berlin_document::ComponentId(std::mem::take(&mut id.0)),
+        level: *level,
+        role: role.take(),
+        title: std::mem::take(title),
+        blocks: std::mem::take(blocks),
+    };
+    let section = mapper.call_within_context::<ScriptSection>(context, (section,))?;
+    *block = Block::Section {
+        id: section.id,
+        level: section.level,
+        role: section.role,
+        title: section.title,
+        blocks: section.blocks,
+    };
+    Ok(())
 }
 
 fn inline_plain_text(inlines: &[Inline]) -> String {
     let mut text = String::new();
+    append_title_inlines(inlines, &mut text);
+    text
+}
+
+fn append_title_inlines(inlines: &[Inline], text: &mut String) {
     for inline in inlines {
         match inline {
             Inline::Math { tex } => text.push_str(tex),
             Inline::Text { value } | Inline::Code { value } | Inline::Html { value } => {
                 text.push_str(value)
             }
-            Inline::Emphasis { content }
-            | Inline::Strong { content }
-            | Inline::Strikethrough { content }
-            | Inline::CrossReference { content, .. }
-            | Inline::Link { content, .. } => text.push_str(&inline_plain_text(content)),
-            Inline::DocumentLink(link) => text.push_str(&inline_plain_text(&link.content)),
-            Inline::Image { description, .. } => text.push_str(&inline_plain_text(description)),
             Inline::SoftBreak | Inline::LineBreak => text.push(' '),
             Inline::FootnoteReference { name } => text.push_str(name),
+            Inline::Image { description, .. } => append_title_inlines(description, text),
+            _ => {
+                if let Some(content) = inline.child_inlines() {
+                    append_title_inlines(content, text);
+                }
+            }
         }
     }
-    text
 }

@@ -80,12 +80,13 @@ pub fn print_current_plan(
             .map(|path| format!(" -> {}", path.display()))
             .unwrap_or_default();
 
+        let description = node.operation.describe();
         println!(
             "{:<18} {:<24} <- {:<30} [{:?}]{}",
             node.id,
-            operation_name(&node.operation),
+            operation_name(&node.operation, description.label),
             dependencies,
-            node.operation.output_kind(),
+            description.signature.output,
             output,
         );
         if let Some(destination) = &node.deployment {
@@ -99,34 +100,76 @@ pub fn print_current_plan(
     Ok(())
 }
 
-fn operation_name(operation: &Operation) -> String {
+fn operation_name(operation: &Operation, label: &str) -> String {
     match operation {
-        Operation::AssembleCatalog { .. } => "assemble resource catalog".into(),
-        Operation::Compose { composer } => format!("compose {}", composer.name()),
-        Operation::RenderHtml { .. } => "render HTML".into(),
-        Operation::RenderText { .. } => "render text".into(),
-        Operation::CompileDiagrams { engine } => format!("compile diagrams ({})", engine.program()),
-        Operation::LoadLatex { pattern } => format!("load latex {pattern}"),
-        Operation::CompilePapers { .. } => "compile papers".into(),
-        Operation::LoadOrg { pattern } => format!("load org {pattern}"),
-        Operation::LoadMarkdown { pattern } => format!("load markdown {pattern}"),
-        Operation::LoadData { pattern } => format!("load data {pattern}"),
-        Operation::LoadCss { pattern } => format!("load css {pattern}"),
-        Operation::LoadAssets { pattern } => format!("load assets {pattern}"),
-        Operation::ExportOrg { backend, section } => format!("export org ({backend}, {section})"),
-        Operation::ParseMarkdown => "parse markdown".into(),
-        Operation::ParseDocuments => "parse semantic documents".into(),
-        Operation::MergeDocuments => "merge documents".into(),
-        Operation::ParseResources { namespace } => format!("parse resources ({namespace})"),
-        Operation::MapDocuments { mapper } => format!("map documents ({})", mapper.as_str()),
-        Operation::CompileCss => "compile css".into(),
-        Operation::CopyAssets => "copy assets".into(),
+        Operation::LoadLatex { pattern }
+        | Operation::LoadOrg { pattern }
+        | Operation::LoadMarkdown { pattern }
+        | Operation::LoadData { pattern }
+        | Operation::LoadCss { pattern }
+        | Operation::LoadAssets { pattern } => format!("{label} {pattern}"),
+        Operation::Compose { composer } => format!("{label} {}", composer.name()),
+        Operation::CompileDiagrams { engine } => format!("{label} ({})", engine.program()),
+        Operation::ExportOrg { backend, section } => format!("{label} ({backend}, {section})"),
+        Operation::ParseResources { namespace } => format!("{label} ({namespace})"),
+        Operation::MapDocuments { mapper } => format!("{label} ({})", mapper.as_str()),
+        _ => label.into(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_labels_include_selected_operation_arguments() {
+        let cases = [
+            (
+                Operation::LoadLatex {
+                    pattern: "papers/*.tex".into(),
+                },
+                "load latex papers/*.tex",
+            ),
+            (
+                Operation::Compose {
+                    composer: berlin_core::FunctionRef::new("notebook").into(),
+                },
+                "compose notebook",
+            ),
+            (
+                Operation::CompileDiagrams {
+                    engine: berlin_core::TexEngine::LuaLatex,
+                },
+                "compile diagrams (lualatex)",
+            ),
+            (
+                Operation::ExportOrg {
+                    backend: "hugo".into(),
+                    section: "notes".into(),
+                },
+                "export org (hugo, notes)",
+            ),
+            (
+                Operation::ParseResources {
+                    namespace: "reading".into(),
+                },
+                "parse resources (reading)",
+            ),
+            (
+                Operation::MapDocuments {
+                    mapper: berlin_core::FunctionRef::new("edit"),
+                },
+                "map documents (edit)",
+            ),
+            (Operation::CompileCss, "compile css"),
+        ];
+        for (operation, label) in cases {
+            assert_eq!(
+                operation_name(&operation, operation.describe().label),
+                label
+            );
+        }
+    }
 
     fn scripted_plan(name: &str) -> berlin_core::PipelinePlan {
         berlin_pipeline_dsl::RhaiPipelineLoader::new(include_str!(

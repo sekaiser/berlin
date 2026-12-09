@@ -11,6 +11,21 @@ pub(super) fn render(
     let mut output = BoundedWriter::new(assembly.catalog().limits().output_bytes);
     let mut xml = Xml(&mut output);
     xml.raw("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel>\n")?;
+    write_channel(&mut xml, assembly, site, options, mount)?;
+    for (entry, route) in ordered_entries(assembly)? {
+        write_item(&mut xml, entry, route, mount)?;
+    }
+    xml.raw("</channel></rss>\n")?;
+    Ok(output.into_bytes())
+}
+
+fn write_channel(
+    xml: &mut Xml<'_>,
+    assembly: &SiteAssembly,
+    site: &PublicationSite,
+    options: &SiteHtmlOptions,
+    mount: &url::Url,
+) -> Result<()> {
     let title = site.title.as_deref().unwrap_or(&assembly.spec().title);
     xml.element("title", title)?;
     xml.element("link", mount.as_str())?;
@@ -27,7 +42,10 @@ pub(super) fn render(
         .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
     xml.raw("<atom:link href=\"")?;
     xml.text(feed_url.as_str(), false)?;
-    xml.raw("\" rel=\"self\" type=\"application/rss+xml\"/>\n")?;
+    xml.raw("\" rel=\"self\" type=\"application/rss+xml\"/>\n")
+}
+
+fn ordered_entries(assembly: &SiteAssembly) -> Result<Vec<(&ResourceEntry, &String)>> {
     let catalog = assembly.catalog();
     let mut entries = assembly
         .document_routes()
@@ -45,52 +63,76 @@ pub(super) fn render(
             .cmp(&a.descriptor().published)
             .then_with(|| a.descriptor().id.cmp(&b.descriptor().id))
     });
-    for (entry, route) in entries {
-        let document = entry.handle().try_local_document()?;
-        if document.metadata.draft {
-            continue;
-        }
-        let descriptor = entry.descriptor();
-        let url = mount
-            .join(route)
-            .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
-        // No source URIs, private paths, titles, slugs, revision hashes or clock
-        // values in the public identity. The site URL scopes ordinary local IDs.
-        let identity = fingerprint(
-            "rss-document-identity/v1",
-            &(mount.as_str(), &descriptor.id),
-        )?;
-        xml.raw("<item>\n")?;
-        xml.element("title", &descriptor.title)?;
-        xml.element("link", url.as_str())?;
-        xml.raw("<guid isPermaLink=\"false\">urn:berlin:rss:")?;
-        xml.text(&identity, false)?;
-        xml.raw("</guid>\n")?;
-        if let Some(date) = &document.metadata.published {
-            xml.element("pubDate", &rss_date(date)?)?;
-        }
-        if let Some(summary) = descriptor
-            .description
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            // RSS descriptions are commonly interpreted as HTML after XML
-            // decoding. Encode literal text at both boundaries to keep a
-            // metadata string containing markup from becoming active content.
-            xml.raw("<description>")?;
-            xml.text(summary, true)?;
-            xml.raw("</description>\n")?;
-        }
-        for author in &descriptor.authors {
-            xml.element("dc:creator", author)?;
-        }
-        for tag in &descriptor.topics {
-            xml.element("category", tag)?;
-        }
-        xml.raw("</item>\n")?;
+    Ok(entries)
+}
+
+fn write_item(
+    xml: &mut Xml<'_>,
+    entry: &ResourceEntry,
+    route: &str,
+    mount: &url::Url,
+) -> Result<()> {
+    let document = entry.handle().try_local_document()?;
+    if document.metadata.draft {
+        return Ok(());
     }
-    xml.raw("</channel></rss>\n")?;
-    Ok(output.into_bytes())
+    let descriptor = entry.descriptor();
+    write_item_header(xml, descriptor, route, mount)?;
+    document
+        .metadata
+        .published
+        .as_ref()
+        .map_or(Ok(()), |date| xml.element("pubDate", &rss_date(date)?))?;
+    write_item_details(xml, descriptor)?;
+    xml.raw("</item>\n")
+}
+
+fn write_item_header(
+    xml: &mut Xml<'_>,
+    descriptor: &ResourceDescriptor,
+    route: &str,
+    mount: &url::Url,
+) -> Result<()> {
+    let url = mount
+        .join(route)
+        .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
+    // The site URL scopes a public identity that stays stable across revisions.
+    let identity = fingerprint(
+        "rss-document-identity/v1",
+        &(mount.as_str(), &descriptor.id),
+    )?;
+    xml.raw("<item>\n")?;
+    xml.element("title", &descriptor.title)?;
+    xml.element("link", url.as_str())?;
+    write_guid(xml, &identity)
+}
+
+fn write_guid(xml: &mut Xml<'_>, identity: &str) -> Result<()> {
+    xml.raw("<guid isPermaLink=\"false\">urn:berlin:rss:")?;
+    xml.text(identity, false)?;
+    xml.raw("</guid>\n")
+}
+
+fn write_item_details(xml: &mut Xml<'_>, descriptor: &ResourceDescriptor) -> Result<()> {
+    if let Some(summary) = descriptor
+        .description
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        // RSS descriptions are commonly interpreted as HTML after XML
+        // decoding. Encode literal text at both boundaries to keep a
+        // metadata string containing markup from becoming active content.
+        xml.raw("<description>")?;
+        xml.text(summary, true)?;
+        xml.raw("</description>\n")?;
+    }
+    for author in &descriptor.authors {
+        xml.element("dc:creator", author)?;
+    }
+    for tag in &descriptor.topics {
+        xml.element("category", tag)?;
+    }
+    Ok(())
 }
 
 struct Xml<'a>(&'a mut BoundedWriter);
@@ -112,24 +154,9 @@ impl Xml<'_> {
     fn text(&mut self, value: &str, html: bool) -> Result<()> {
         let mut start = 0;
         for (index, ch) in value.char_indices() {
-            if (ch < ' ' && !matches!(ch, '\t' | '\n' | '\r'))
-                || matches!(ch, '\u{fffe}' | '\u{ffff}')
-            {
-                return Err(failure(
-                    Code::InvalidProperty,
-                    "RSS metadata contains a character forbidden by XML 1.0",
-                ));
-            }
-            let escaped = match (ch, html) {
-                ('&', false) => "&amp;",
-                ('<', false) => "&lt;",
-                ('>', false) => "&gt;",
-                ('\"', false) => "&quot;",
-                ('\'', false) => "&apos;",
-                ('&', true) => "&amp;amp;",
-                ('<', true) => "&amp;lt;",
-                ('>', true) => "&amp;gt;",
-                _ => continue,
+            validate_xml_character(ch)?;
+            let Some(escaped) = escape(ch, html) else {
+                continue;
             };
             self.raw(&value[start..index])?;
             self.raw(escaped)?;
@@ -137,6 +164,31 @@ impl Xml<'_> {
         }
         self.raw(&value[start..])
     }
+}
+
+fn validate_xml_character(ch: char) -> Result<()> {
+    if (ch < ' ' && !matches!(ch, '\t' | '\n' | '\r')) || matches!(ch, '\u{fffe}' | '\u{ffff}') {
+        return Err(failure(
+            Code::InvalidProperty,
+            "RSS metadata contains a character forbidden by XML 1.0",
+        ));
+    }
+    Ok(())
+}
+
+fn escape(ch: char, html: bool) -> Option<&'static str> {
+    const XML: [(char, &str); 5] = [
+        ('&', "&amp;"),
+        ('<', "&lt;"),
+        ('>', "&gt;"),
+        ('"', "&quot;"),
+        ('\'', "&apos;"),
+    ];
+    const HTML: [(char, &str); 3] = [('&', "&amp;amp;"), ('<', "&amp;lt;"), ('>', "&amp;gt;")];
+    let lookup = if html { &HTML[..] } else { &XML[..] };
+    lookup
+        .iter()
+        .find_map(|&(character, replacement)| (ch == character).then_some(replacement))
 }
 
 fn rss_date(date: &PublicationDate) -> Result<String> {

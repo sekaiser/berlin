@@ -7,6 +7,14 @@ use berlin_publication::{
 use serde::{Deserialize, Serialize};
 
 const BUILD_LIMIT: usize = 16 * 1024 * 1024;
+pub(super) const TABLES: &[&str] = &[
+    "build_runs",
+    "build_inputs",
+    "build_outputs",
+    "build_diagnostics",
+    "build_catalogs",
+    "catalog_resources",
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,21 +80,7 @@ pub(super) fn schema(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
 }
 
 pub(super) fn payload(receipt: &BuildReceipt) -> Result<String, Error> {
-    if receipt.schema_version != 1 || !matches!(receipt.status.as_str(), "succeeded" | "failed") {
-        bail!("unsupported build receipt schema/status");
-    }
-    if (receipt.status == "failed") != receipt.error.is_some()
-        || (receipt.status == "failed" && !receipt.outputs.is_empty())
-    {
-        bail!("inconsistent build receipt outcome");
-    }
-    if receipt
-        .stage
-        .as_deref()
-        .is_some_and(|s| !matches!(s, "execution" | "setup"))
-    {
-        bail!("unsupported build receipt stage");
-    }
+    validate_receipt_outcome(receipt)?;
     for hash in receipt
         .inputs
         .iter()
@@ -102,6 +96,25 @@ pub(super) fn payload(receipt: &BuildReceipt) -> Result<String, Error> {
     Ok(encoded)
 }
 
+fn validate_receipt_outcome(receipt: &BuildReceipt) -> Result<(), Error> {
+    if receipt.schema_version != 1 || !matches!(receipt.status.as_str(), "succeeded" | "failed") {
+        bail!("unsupported build receipt schema/status");
+    }
+    if (receipt.status == "failed") != receipt.error.is_some()
+        || (receipt.status == "failed" && !receipt.outputs.is_empty())
+    {
+        bail!("inconsistent build receipt outcome");
+    }
+    if receipt
+        .stage
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "execution" | "setup"))
+    {
+        bail!("unsupported build receipt stage");
+    }
+    Ok(())
+}
+
 pub(super) fn import_legacy(root: &Path) -> Result<Vec<(String, BuildReceipt)>, Error> {
     let directory = root.join(".berlin/receipts");
     if !directory.try_exists()? {
@@ -114,27 +127,38 @@ pub(super) fn import_legacy(root: &Path) -> Result<Vec<(String, BuildReceipt)>, 
     files.sort();
     let mut receipts = vec![];
     for path in files {
-        // NamedTempFile can remain after a process interruption; it never became authoritative.
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("invalid receipt filename")?;
-        if name.starts_with('.') {
-            continue;
+        if let Some(receipt) = read_legacy_receipt(&path)? {
+            receipts.push(receipt);
         }
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            bail!("unexpected file in build receipts");
-        }
-        release::ensure_file(&path)?;
-        if fs::metadata(&path)?.len() > BUILD_LIMIT as u64 {
-            bail!("legacy build receipt exceeds its size limit");
-        }
-        let receipt: BuildReceipt = serde_json::from_slice(&fs::read(&path)?)
-            .with_context(|| format!("invalid build receipt {}", path.display()))?;
-        payload(&receipt)?;
-        receipts.push((name.to_owned(), receipt));
     }
     Ok(receipts)
+}
+
+fn read_legacy_receipt(path: &Path) -> Result<Option<(String, BuildReceipt)>, Error> {
+    // NamedTempFile can remain after a process interruption; it never became authoritative.
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid receipt filename")?;
+    if name.starts_with('.') {
+        return Ok(None);
+    }
+    if path.extension().and_then(|s| s.to_str()) != Some("json") {
+        bail!("unexpected file in build receipts");
+    }
+    let receipt = read_receipt_file(path)?;
+    Ok(Some((name.to_owned(), receipt)))
+}
+
+fn read_receipt_file(path: &Path) -> Result<BuildReceipt, Error> {
+    release::ensure_file(path)?;
+    if fs::metadata(path)?.len() > BUILD_LIMIT as u64 {
+        bail!("legacy build receipt exceeds its size limit");
+    }
+    let receipt: BuildReceipt = serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("invalid build receipt {}", path.display()))?;
+    payload(&receipt)?;
+    Ok(receipt)
 }
 
 pub(super) fn insert(
@@ -157,6 +181,13 @@ fn insert_at(
         i64::try_from(receipt.started_at_unix_seconds)?, receipt.duration_ms.to_string(), receipt.stage, legacy,
         encoded, release::digest(encoded.as_bytes())])?;
     let run = tx.last_insert_rowid();
+    insert_built_files(tx, receipt, run)?;
+    insert_build_diagnostics(tx, receipt, run)?;
+    insert_catalogs(tx, receipt, run)?;
+    Ok(run)
+}
+
+fn insert_built_files(tx: &Transaction<'_>, receipt: &BuildReceipt, run: i64) -> Result<(), Error> {
     for (i, r) in receipt.inputs.iter().enumerate() {
         tx.execute(
             "INSERT INTO build_inputs VALUES (?1,?2,?3,?4,?5)",
@@ -169,12 +200,24 @@ fn insert_at(
             params![run, i as i64, r.path, r.sha256],
         )?;
     }
+    Ok(())
+}
+
+fn insert_build_diagnostics(
+    tx: &Transaction<'_>,
+    receipt: &BuildReceipt,
+    run: i64,
+) -> Result<(), Error> {
     for (i, r) in receipt.diagnostics.iter().enumerate() {
         tx.execute(
             "INSERT INTO build_diagnostics VALUES (?1,?2,?3,?4,?5,?6)",
             params![run, i as i64, r.node, r.content_id, r.code, r.message],
         )?;
     }
+    Ok(())
+}
+
+fn insert_catalogs(tx: &Transaction<'_>, receipt: &BuildReceipt, run: i64) -> Result<(), Error> {
     for catalog in &receipt.catalogs {
         tx.execute(
             "INSERT INTO build_catalogs VALUES (?1,?2,?3,?4)",
@@ -197,7 +240,7 @@ fn insert_at(
             )?;
         }
     }
-    Ok(run)
+    Ok(())
 }
 
 impl Store {
@@ -253,12 +296,7 @@ impl Store {
     pub(super) fn validate_builds(&self) -> Result<(), Error> {
         // Reconstruct one run at a time so validation memory is bounded by a
         // receipt, rather than the lifetime size of the project's build history.
-        let mut expected = Connection::open_in_memory()?;
-        {
-            let tx = expected.transaction()?;
-            schema(&tx)?;
-            tx.commit()?;
-        }
+        let mut expected = empty_build_index()?;
         let mut query = self
             .connection
             .prepare("SELECT id,legacy_key FROM build_runs ORDER BY id")?;
@@ -266,46 +304,83 @@ impl Store {
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let legacy: Option<String> = row.get(1)?;
-            let r = self.read_build(id)?;
-            let tx = expected.transaction()?;
-            insert_at(&tx, &r, legacy.as_deref(), Some(id))?;
-            tx.commit()?;
-            for table in [
-                "build_runs",
-                "build_inputs",
-                "build_outputs",
-                "build_diagnostics",
-                "build_catalogs",
-                "catalog_resources",
-            ] {
-                let key = if table == "build_runs" {
-                    "id"
-                } else {
-                    "run_id"
-                };
-                let sql = format!("SELECT * FROM {table} WHERE {key}=?1 ORDER BY 1,2,3");
-                let mut actual = self.connection.prepare(&sql)?;
-                let mut wanted = expected.prepare(&sql)?;
-                let columns = actual.column_count();
-                let mut a = actual.query([id])?;
-                let mut b = wanted.query([id])?;
-                loop {
-                    match (a.next()?, b.next()?) {
-                        (None, None) => break,
-                        (Some(a), Some(b)) => {
-                            for i in 0..columns {
-                                if a.get_ref(i)? != b.get_ref(i)? {
-                                    bail!("build history projection mismatch in {table}");
-                                }
-                            }
-                        }
-                        _ => bail!("build history projection mismatch in {table}"),
-                    }
-                }
-            }
-            expected.execute_batch("DELETE FROM catalog_resources; DELETE FROM build_catalogs;
-                DELETE FROM build_diagnostics; DELETE FROM build_outputs; DELETE FROM build_inputs; DELETE FROM build_runs;")?;
+            self.validate_build(&mut expected, id, legacy.as_deref())?;
         }
         Ok(())
     }
+
+    fn validate_build(
+        &self,
+        expected: &mut Connection,
+        id: i64,
+        legacy: Option<&str>,
+    ) -> Result<(), Error> {
+        let receipt = self.read_build(id)?;
+        let tx = expected.transaction()?;
+        insert_at(&tx, &receipt, legacy, Some(id))?;
+        tx.commit()?;
+        for &table in TABLES {
+            if !matches_build_projection(&self.connection, expected, table, id)? {
+                bail!("build history projection mismatch in {table}");
+            }
+        }
+        expected.execute_batch("DELETE FROM catalog_resources; DELETE FROM build_catalogs;
+            DELETE FROM build_diagnostics; DELETE FROM build_outputs; DELETE FROM build_inputs; DELETE FROM build_runs;")?;
+        Ok(())
+    }
+}
+
+fn empty_build_index() -> Result<Connection, Error> {
+    let mut expected = Connection::open_in_memory()?;
+    let tx = expected.transaction()?;
+    schema(&tx)?;
+    tx.commit()?;
+    Ok(expected)
+}
+
+fn matches_build_projection(
+    actual: &Connection,
+    expected: &Connection,
+    table: &str,
+    run: i64,
+) -> Result<bool, Error> {
+    let key = if table == "build_runs" {
+        "id"
+    } else {
+        "run_id"
+    };
+    let sql = format!("SELECT * FROM {table} WHERE {key}=?1 ORDER BY 1,2,3");
+    let mut actual = actual.prepare(&sql)?;
+    let mut expected = expected.prepare(&sql)?;
+    let columns = actual.column_count();
+    let mut actual = actual.query([run])?;
+    let mut expected = expected.query([run])?;
+    compare_projection_rows(&mut actual, &mut expected, columns)
+}
+
+fn compare_projection_rows(
+    actual: &mut rusqlite::Rows<'_>,
+    expected: &mut rusqlite::Rows<'_>,
+    columns: usize,
+) -> Result<bool, Error> {
+    loop {
+        match (actual.next()?, expected.next()?) {
+            (None, None) => return Ok(true),
+            (Some(actual), Some(expected)) if rows_match(actual, expected, columns)? => {}
+            _ => return Ok(false),
+        }
+    }
+}
+
+fn rows_match(
+    actual: &rusqlite::Row<'_>,
+    expected: &rusqlite::Row<'_>,
+    columns: usize,
+) -> rusqlite::Result<bool> {
+    for index in 0..columns {
+        if actual.get_ref(index)? != expected.get_ref(index)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

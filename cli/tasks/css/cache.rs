@@ -102,52 +102,96 @@ fn compile_inner<P: SourceProvider<Error = std::io::Error>>(
         before_compile();
         return super::compile_with(&source, provider, mode.options()?);
     };
-    let hint_key = CacheKey::new("css-dependencies/v2", &identity)?;
-    if let Some(hint) = cache.load::<Dependencies>(&hint_key)
-        && hint.value.files.contains_key(&identity.0)
-        && hint.value.verify(&root, provider, logical_files)
-    {
-        let key = CacheKey::new("css-output/v2", &(&identity, &hint.value))?;
-        if let Some(output) = cache.load::<()>(&key)
-            && let Ok(css) = String::from_utf8(output.bytes)
+    CachedCompilation::new(cache, &root, identity)?.compile(&source, provider, before_compile)
+}
+
+type CssIdentity = (PathBuf, Mode, &'static str, bool);
+
+struct CachedCompilation<'a> {
+    cache: &'a ArtifactCache,
+    root: &'a Path,
+    identity: CssIdentity,
+    hint_key: CacheKey,
+}
+
+impl<'a> CachedCompilation<'a> {
+    fn new(cache: &'a ArtifactCache, root: &'a Path, identity: CssIdentity) -> Result<Self, Error> {
+        let hint_key = CacheKey::new("css-dependencies/v2", &identity)?;
+        Ok(Self {
+            cache,
+            root,
+            identity,
+            hint_key,
+        })
+    }
+
+    fn reuse<P: SourceProvider<Error = std::io::Error>>(
+        &self,
+        provider: &P,
+    ) -> Result<Option<String>, Error> {
+        let Some(hint) = self.cache.load::<Dependencies>(&self.hint_key) else {
+            return Ok(None);
+        };
+        if !hint.value.files.contains_key(&self.identity.0)
+            || !hint.value.verify(self.root, provider, self.identity.3)
         {
-            log::info!("Reusing CSS {}", identity.0.display());
+            return Ok(None);
+        }
+        let key = CacheKey::new("css-output/v2", &(&self.identity, &hint.value))?;
+        Ok(self
+            .cache
+            .load::<()>(&key)
+            .and_then(|output| String::from_utf8(output.bytes).ok()))
+    }
+
+    fn compile<P: SourceProvider<Error = std::io::Error>>(
+        &self,
+        source: &Path,
+        provider: &P,
+        before_compile: impl FnOnce(),
+    ) -> Result<String, Error> {
+        if let Some(css) = self.reuse(provider)? {
+            log::info!("Reusing CSS {}", self.identity.0.display());
             return Ok(css);
         }
+        log::info!("Compiling CSS {}", self.identity.0.display());
+        // Lightning CSS may read imports in parallel. The lock only tracks dependencies.
+        before_compile();
+        let tracked = Tracking {
+            logical_files: self.identity.3,
+            provider,
+            root: self.root,
+            dependencies: Mutex::new(Some(Dependencies::default())),
+        };
+        let css = super::compile_with(source, &tracked, self.identity.1.options()?)?;
+        let dependencies = tracked
+            .dependencies
+            .into_inner()
+            .map_err(|_| anyhow!("CSS dependency lock poisoned"))?;
+        if let Some(dependencies) = dependencies {
+            self.store(&css, dependencies)?;
+        }
+        Ok(css)
     }
-    log::info!("Compiling CSS {}", identity.0.display());
-    // Lightning CSS's SourceProvider is Send + Sync and may read imports in
-    // parallel. The lock is only for recording, not shared pipeline ownership.
-    before_compile();
-    let tracked = Tracking {
-        logical_files,
-        provider,
-        root: &root,
-        dependencies: Mutex::new(Some(Dependencies::default())),
-    };
-    let css = super::compile_with(&source, &tracked, mode.options()?)?;
-    if let Some(dependencies) = tracked
-        .dependencies
-        .into_inner()
-        .map_err(|_| anyhow!("CSS dependency lock poisoned"))?
-    {
-        let key = CacheKey::new("css-output/v2", &(&identity, &dependencies))?;
-        cache.store(
+
+    fn store(&self, css: &str, dependencies: Dependencies) -> Result<(), Error> {
+        let key = CacheKey::new("css-output/v2", &(&self.identity, &dependencies))?;
+        self.cache.store(
             &key,
             &Artifact {
                 value: (),
                 bytes: css.as_bytes().to_vec(),
             },
         );
-        cache.store(
-            &hint_key,
+        self.cache.store(
+            &self.hint_key,
             &Artifact {
                 value: dependencies,
                 bytes: Vec::new(),
             },
         );
+        Ok(())
     }
-    Ok(css)
 }
 
 impl Dependencies {

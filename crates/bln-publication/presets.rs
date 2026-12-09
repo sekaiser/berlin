@@ -155,7 +155,39 @@ fn reading_list(title: &str, selection: &ResourceSelection) -> ComponentCall {
 }
 impl NotebookConfig {
     pub fn compose(&self, catalog: &PublicationCatalog) -> Result<SiteSpec> {
-        let limits = catalog.limits();
+        self.validate(catalog)?;
+        let sources = NotebookSources::capture(self, catalog)?;
+        let guides = sources
+            .authored
+            .iter()
+            .filter(|entry| entry.descriptor().kind.as_str() == "guide")
+            .map(ResourceEntry::reference)
+            .collect::<Vec<_>>();
+        self.validate_expansion(&sources, !guides.is_empty(), catalog.limits().occurrences)?;
+        let mut result = SiteSpec::new(PublicationId(self.id.clone()), self.title.clone());
+        sources.record(&mut result, catalog.limits())?;
+        self.add_pages(&mut result, &sources, &guides)?;
+        result.add_document_pages(sources.authored.query().clone(), &self.document_prefix);
+        result.add_tag_pages(sources.all.query().clone());
+        result.add_search(sources.all.query().clone());
+        result.add_redirects(sources.authored.query().clone());
+        Ok(result)
+    }
+}
+
+impl NotebookConfig {
+    fn validate(&self, catalog: &PublicationCatalog) -> Result<()> {
+        self.validate_fields(catalog.limits())?;
+        self.validate_work(catalog)?;
+        for page in &self.pages {
+            validate_site_route(&page.route)?;
+        }
+        validate_site_route(&self.notes_route)?;
+        validate_site_route(&self.reading_route)?;
+        validate_site_route(&format!("{}/example.html", self.document_prefix))
+    }
+
+    fn validate_fields(&self, limits: &crate::PublicationLimits) -> Result<()> {
         encoded_size(self, limits.property_bytes)?;
         if self.home_limit == Some(0) {
             return Err(invalid("home_limit must be greater than zero"));
@@ -184,6 +216,11 @@ impl NotebookConfig {
                 "notebook configuration string budget exceeded",
             ));
         }
+        Ok(())
+    }
+
+    fn validate_work(&self, catalog: &PublicationCatalog) -> Result<()> {
+        let limits = catalog.limits();
         if self.pages.len().saturating_add(5) > limits.occurrences
             || catalog
                 .len()
@@ -197,113 +234,51 @@ impl NotebookConfig {
                 "notebook page or query work budget exceeded",
             ));
         }
-        for page in &self.pages {
-            validate_site_route(&page.route)?;
-        }
-        validate_site_route(&self.notes_route)?;
-        validate_site_route(&self.reading_route)?;
-        validate_site_route(&format!("{}/example.html", self.document_prefix))?;
-        let authored = catalog.select(&self.documents)?;
-        authored.local_documents()?;
-        let home_selection = self
-            .home_limit
-            .map(|limit| {
-                let mut query = self.documents.clone();
-                query.limit = Some(query.limit.map_or(limit, |existing| existing.min(limit)));
-                catalog.select(&query)
-            })
-            .transpose()?;
-        let home_authored = home_selection.as_ref().unwrap_or(&authored);
-        let reading = catalog.select(&self.reading)?;
-        let all = catalog.select(&ResourceQuery {
-            order: ResourceOrder::IdAsc,
-            ..Default::default()
-        })?;
-        let guides = authored
-            .iter()
-            .filter(|entry| entry.descriptor().kind.as_str() == "guide")
-            .map(ResourceEntry::reference)
-            .collect::<Vec<_>>();
+        Ok(())
+    }
+
+    fn validate_expansion(
+        &self,
+        sources: &NotebookSources,
+        has_guides: bool,
+        limit: usize,
+    ) -> Result<()> {
         // Bound expansion before constructing repeated card trees. Assemblies
         // subsequently enforce exact cumulative nodes, properties and routes.
-        let nodes = authored
+        let nodes = sources
+            .authored
             .len()
-            .saturating_add(home_authored.len())
-            .saturating_add(reading.len().saturating_mul(2))
+            .saturating_add(sources.home().len())
+            .saturating_add(sources.reading.len().saturating_mul(2))
             .saturating_add(self.pages.len().saturating_mul(2))
             .saturating_add(16)
-            .saturating_add(usize::from(!guides.is_empty()));
-        if nodes > limits.occurrences {
+            .saturating_add(usize::from(has_guides));
+        if nodes > limit {
             return Err(Diagnostic::new(
                 Code::ResourceLimit,
                 Stage::Construction,
                 "notebook component expansion exceeds occurrence budget",
             ));
         }
-        let mut result = SiteSpec::new(PublicationId(self.id.clone()), self.title.clone());
-        for selected in [&authored, &reading, &all] {
-            result.record_selection(selected, limits)?;
-        }
-        if let Some(selected) = &home_selection {
-            result.record_selection(selected, limits)?;
-        }
-        let mut home = vec![];
-        if !guides.is_empty() {
-            home.push(
-                RelatedWork {
-                    sources: guides.clone(),
-                    title: Some("Start here".into()),
-                }
-                .into_call(),
-            );
-        }
-        if !home_authored.is_empty() {
-            home.push(section("From the notebook", featured(home_authored)));
-        }
-        home.push(
-            RelatedWork {
-                sources: all.iter().map(ResourceEntry::reference).collect(),
-                title: Some("Follow a thread".into()),
-            }
-            .into_call(),
-        );
-        if !reading.is_empty() {
-            home.push(reading_list("Worth keeping.", &reading));
-        }
-        result.add_page(
-            "home",
-            "index.html",
-            publication("home", &self.home_title, home)?,
-        );
-        let mut notes = vec![];
-        if !guides.is_empty() {
-            notes.push(
-                RelatedWork {
-                    sources: guides,
-                    title: Some("Start here".into()),
-                }
-                .into_call(),
-            );
-        }
-        notes.push(if authored.is_empty() {
-            introduction("The first notes are taking shape.")
-        } else {
-            section("Notes", featured(&authored))
-        });
+        Ok(())
+    }
+
+    fn add_pages(
+        &self,
+        result: &mut SiteSpec,
+        sources: &NotebookSources,
+        guides: &[ResourceRef],
+    ) -> Result<()> {
+        result.add_page("home", "index.html", self.home_page(sources, guides)?);
         result.add_page(
             "notes",
             &self.notes_route,
-            publication("notes", "Notes", notes)?,
+            notes_page(&sources.authored, guides)?,
         );
-        let saved = if reading.is_empty() {
-            introduction("No saved references yet.")
-        } else {
-            reading_list("Reading", &reading)
-        };
         result.add_page(
             "reading",
             &self.reading_route,
-            publication("reading", "Reading", vec![saved])?,
+            reading_page(&sources.reading)?,
         );
         for page in &self.pages {
             result.add_page(
@@ -316,12 +291,111 @@ impl NotebookConfig {
                 )?,
             );
         }
-        result.add_document_pages(authored.query().clone(), &self.document_prefix);
-        result.add_tag_pages(all.query().clone());
-        result.add_search(all.query().clone());
-        result.add_redirects(authored.query().clone());
-        Ok(result)
+        Ok(())
     }
+
+    fn home_page(
+        &self,
+        sources: &NotebookSources,
+        guides: &[ResourceRef],
+    ) -> Result<PublicationSpec> {
+        let mut home = Vec::new();
+        let home_authored = sources.home();
+        if !guides.is_empty() {
+            home.push(guide_links(guides));
+        }
+        if !home_authored.is_empty() {
+            home.push(section("From the notebook", featured(home_authored)));
+        }
+        home.push(
+            RelatedWork {
+                sources: sources.all.iter().map(ResourceEntry::reference).collect(),
+                title: Some("Follow a thread".into()),
+            }
+            .into_call(),
+        );
+        if !sources.reading.is_empty() {
+            home.push(reading_list("Worth keeping.", &sources.reading));
+        }
+        publication("home", &self.home_title, home)
+    }
+}
+
+struct NotebookSources {
+    authored: ResourceSelection,
+    home_selection: Option<ResourceSelection>,
+    reading: ResourceSelection,
+    all: ResourceSelection,
+}
+
+impl NotebookSources {
+    fn capture(config: &NotebookConfig, catalog: &PublicationCatalog) -> Result<Self> {
+        let authored = catalog.select(&config.documents)?;
+        authored.local_documents()?;
+        let home_selection = config
+            .home_limit
+            .map(|limit| {
+                let mut query = config.documents.clone();
+                query.limit = Some(query.limit.map_or(limit, |existing| existing.min(limit)));
+                catalog.select(&query)
+            })
+            .transpose()?;
+        let reading = catalog.select(&config.reading)?;
+        let all = catalog.select(&ResourceQuery {
+            order: ResourceOrder::IdAsc,
+            ..Default::default()
+        })?;
+        Ok(Self {
+            authored,
+            home_selection,
+            reading,
+            all,
+        })
+    }
+
+    fn home(&self) -> &ResourceSelection {
+        self.home_selection.as_ref().unwrap_or(&self.authored)
+    }
+
+    fn record(&self, site: &mut SiteSpec, limits: &crate::PublicationLimits) -> Result<()> {
+        for selected in [&self.authored, &self.reading, &self.all]
+            .into_iter()
+            .chain(self.home_selection.iter())
+        {
+            site.record_selection(selected, limits)?;
+        }
+        Ok(())
+    }
+}
+
+fn notes_page(authored: &ResourceSelection, guides: &[ResourceRef]) -> Result<PublicationSpec> {
+    let mut notes = vec![];
+    if !guides.is_empty() {
+        notes.push(guide_links(guides));
+    }
+    notes.push(if authored.is_empty() {
+        introduction("The first notes are taking shape.")
+    } else {
+        section("Notes", featured(authored))
+    });
+    publication("notes", "Notes", notes)
+}
+
+fn reading_page(reading: &ResourceSelection) -> Result<PublicationSpec> {
+    let saved = if reading.is_empty() {
+        introduction("No saved references yet.")
+    } else {
+        reading_list("Reading", reading)
+    };
+    publication("reading", "Reading", vec![saved])
+}
+
+fn guide_links(guides: &[ResourceRef]) -> ComponentCall {
+    RelatedWork {
+        sources: guides.to_vec(),
+        title: Some("Start here".into()),
+    }
+    .into_call()
 }
 
 /// A summary/link placement, not a conversion of an entire article to text.

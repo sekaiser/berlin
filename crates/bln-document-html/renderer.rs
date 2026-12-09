@@ -16,7 +16,7 @@ use berlin_document::ListItem;
 use berlin_document::PropertyValue;
 use berlin_document::Table;
 use berlin_document::TableAlignment;
-use berlin_document::{ContentId, DocumentLink};
+use berlin_document::{ContentId, DocumentLink, plain_text};
 use comrak::plugins::syntect::SyntectAdapter;
 
 use crate::Html;
@@ -146,19 +146,37 @@ impl<'a> RenderSession<'a> {
 
     fn render_block(&mut self, block: &Block) {
         match block {
-            Block::Math { tex } => self.render_math(tex, true),
-            Block::Equation(equation) => self.render_equation(equation),
+            Block::Math { .. } | Block::Equation(_) | Block::Code(_) | Block::Figure(_) => {
+                self.render_embedded(block)
+            }
             Block::Paragraph { content } => self.render_paragraph(content),
             Block::Heading { level, id, content } => {
                 self.render_heading(*level, id.as_deref(), content)
             }
-            Block::BlockQuote { blocks } => self.render_block_quote(blocks),
             Block::List(list) => self.render_list(list),
-            Block::Code(code) => self.render_code(code),
-            Block::Figure(figure) => self.render_figure(figure),
             Block::Html { value } => self.render_html(value),
             Block::Table(table) => self.render_table(table),
             Block::ThematicBreak => self.output.push_str("<hr />\n"),
+            Block::BlockQuote { .. }
+            | Block::FootnoteDefinition { .. }
+            | Block::Section { .. }
+            | Block::Component { .. } => self.render_container(block),
+        }
+    }
+
+    fn render_embedded(&mut self, block: &Block) {
+        match block {
+            Block::Math { tex } => self.render_math(tex, true),
+            Block::Equation(equation) => self.render_equation(equation),
+            Block::Code(code) => self.render_code(code),
+            Block::Figure(figure) => self.render_figure(figure),
+            _ => unreachable!("expected an embedded block"),
+        }
+    }
+
+    fn render_container(&mut self, block: &Block) {
+        match block {
+            Block::BlockQuote { blocks } => self.render_block_quote(blocks),
             Block::FootnoteDefinition { name, blocks } => {
                 self.render_footnote_definition(name, blocks)
             }
@@ -175,6 +193,7 @@ impl<'a> RenderSession<'a> {
                 properties,
                 blocks,
             } => self.render_component(id, name, properties, blocks),
+            _ => unreachable!("expected a block container"),
         }
     }
 
@@ -491,29 +510,50 @@ impl<'a> RenderSession<'a> {
     fn render_inline(&mut self, inline: &Inline) {
         match inline {
             Inline::Math { tex } => self.render_math(tex, false),
+            Inline::Text { .. } | Inline::Code { .. } | Inline::Html { .. } => {
+                self.render_literal(inline)
+            }
+            Inline::CrossReference { .. }
+            | Inline::Emphasis { .. }
+            | Inline::Strong { .. }
+            | Inline::Strikethrough { .. }
+            | Inline::Link { .. }
+            | Inline::DocumentLink(_) => self.render_markup_inline(inline),
+            Inline::Image {
+                source,
+                title,
+                description,
+            } => self.render_image(source, title.as_deref(), description),
+            Inline::SoftBreak => self.output.push('\n'),
+            Inline::LineBreak => self.output.push_str("<br />\n"),
+            Inline::FootnoteReference { name } => self.render_footnote_reference(name),
+        }
+    }
+
+    fn render_literal(&mut self, inline: &Inline) {
+        match inline {
+            Inline::Text { value } => self.output.push_str(&escape_text(value)),
+            Inline::Code { value } => self.render_inline_code(value),
+            Inline::Html { value } => self.output.push_str(value),
+            _ => unreachable!("expected an inline literal"),
+        }
+    }
+
+    fn render_markup_inline(&mut self, inline: &Inline) {
+        match inline {
             Inline::CrossReference { target, content } => {
                 self.render_link(&format!("#{}", target.0), None, content)
             }
-            Inline::Text { value } => self.output.push_str(&escape_text(value)),
             Inline::Emphasis { content } => self.render_wrapped("em", content),
             Inline::Strong { content } => self.render_wrapped("strong", content),
             Inline::Strikethrough { content } => self.render_wrapped("del", content),
-            Inline::Code { value } => self.render_inline_code(value),
             Inline::Link {
                 destination,
                 title,
                 content,
             } => self.render_link(destination, title.as_deref(), content),
             Inline::DocumentLink(link) => self.render_document_link(link),
-            Inline::Image {
-                source,
-                title,
-                description,
-            } => self.render_image(source, title.as_deref(), description),
-            Inline::Html { value } => self.output.push_str(value),
-            Inline::SoftBreak => self.output.push('\n'),
-            Inline::LineBreak => self.output.push_str("<br />\n"),
-            Inline::FootnoteReference { name } => self.render_footnote_reference(name),
+            _ => unreachable!("expected an inline with nested markup"),
         }
     }
 
@@ -621,26 +661,6 @@ fn heading_id(content: &[Inline]) -> String {
         }
     }
     id
-}
-
-fn plain_text(inlines: &[Inline]) -> String {
-    let mut output = String::new();
-    for inline in inlines {
-        match inline {
-            Inline::Math { tex } => output.push_str(tex),
-            Inline::Text { value } | Inline::Code { value } => output.push_str(value),
-            Inline::Emphasis { content }
-            | Inline::Strong { content }
-            | Inline::Strikethrough { content }
-            | Inline::CrossReference { content, .. }
-            | Inline::Link { content, .. } => output.push_str(&plain_text(content)),
-            Inline::DocumentLink(link) => output.push_str(&plain_text(&link.content)),
-            Inline::Image { description, .. } => output.push_str(&plain_text(description)),
-            Inline::SoftBreak | Inline::LineBreak => output.push(' '),
-            Inline::Html { .. } | Inline::FootnoteReference { .. } => {}
-        }
-    }
-    output
 }
 
 fn escape_text(value: &str) -> String {

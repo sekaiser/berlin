@@ -206,7 +206,7 @@ impl Report {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Disposition {
     Addressed,
@@ -272,59 +272,72 @@ impl View {
             .ok_or_else(|| anyhow::anyhow!("review already completed"))?
             .clone();
         match event {
-            Event::Report { report } => {
-                ensure!(
-                    self.current_record().is_none(),
-                    "this step already has a report"
-                );
-                report.validate(self)?;
-                self.steps.push(StepRecord {
-                    report,
-                    responses: BTreeMap::new(),
-                    reflection: None,
-                });
-            }
+            Event::Report { report } => self.record(report)?,
             Event::Respond {
                 step: event_step,
                 response,
             } => {
-                ensure!(event_step == step, "response step mismatch");
-                text(&response.response)?;
-                if let Some(evidence) = &response.evidence {
-                    text(evidence)?;
-                }
-                let record = self
-                    .steps
-                    .last_mut()
-                    .filter(|s| s.report.step == step)
-                    .ok_or_else(|| anyhow::anyhow!("record a report before responding"))?;
-                ensure!(
-                    (1..=record.report.findings.len()).contains(&response.finding),
-                    "unknown finding in current step"
-                );
-                record.responses.insert(response.finding, response);
+                self.respond(&step, &event_step, response)?;
             }
             Event::Advance {
                 step: event_step,
                 reflection,
             } => {
-                ensure!(event_step == step, "advance step mismatch");
-                text(&reflection)?;
-                let record = self
-                    .steps
-                    .last_mut()
-                    .filter(|s| s.report.step == step)
-                    .ok_or_else(|| anyhow::anyhow!("record a report before advancing"))?;
-                ensure!(
-                    record.responses.len() == record.report.findings.len(),
-                    "respond to every finding before advancing; deferral requires a reason"
-                );
-                record.reflection = Some(reflection);
+                self.advance(&step, &event_step, reflection)?;
             }
         }
         self.event_count += 1;
         Ok(())
     }
+
+    fn record(&mut self, report: Report) -> Result<(), Error> {
+        ensure!(
+            self.current_record().is_none(),
+            "this step already has a report"
+        );
+        report.validate(self)?;
+        self.steps.push(StepRecord {
+            report,
+            responses: BTreeMap::new(),
+            reflection: None,
+        });
+        Ok(())
+    }
+
+    fn respond(&mut self, step: &Step, event_step: &Step, response: Response) -> Result<(), Error> {
+        ensure!(event_step == step, "response step mismatch");
+        text(&response.response)?;
+        if let Some(evidence) = &response.evidence {
+            text(evidence)?;
+        }
+        let record = self.record_mut(step, "record a report before responding")?;
+        ensure!(
+            (1..=record.report.findings.len()).contains(&response.finding),
+            "unknown finding in current step"
+        );
+        record.responses.insert(response.finding, response);
+        Ok(())
+    }
+
+    fn advance(&mut self, step: &Step, event_step: &Step, reflection: String) -> Result<(), Error> {
+        ensure!(event_step == step, "advance step mismatch");
+        text(&reflection)?;
+        let record = self.record_mut(step, "record a report before advancing")?;
+        ensure!(
+            record.responses.len() == record.report.findings.len(),
+            "respond to every finding before advancing; deferral requires a reason"
+        );
+        record.reflection = Some(reflection);
+        Ok(())
+    }
+
+    fn record_mut(&mut self, step: &Step, missing: &str) -> Result<&mut StepRecord, Error> {
+        self.steps
+            .last_mut()
+            .filter(|record| &record.report.step == step)
+            .ok_or_else(|| anyhow::anyhow!("{missing}"))
+    }
+
     pub(crate) fn outstanding(&self) -> usize {
         self.steps
             .iter()

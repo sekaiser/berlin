@@ -89,13 +89,7 @@ impl AuthoringReport {
         documents: impl IntoIterator<Item = &'a berlin_document::Document>,
     ) -> Result<Self, CollectionError> {
         let documents = documents.into_iter().collect::<Vec<_>>();
-        let mut ids = HashSet::new();
-        for document in &documents {
-            crate::validate_collection_document(document)?;
-            if !ids.insert(&document.id) {
-                return Err(CollectionError::DuplicateDocument(document.id.clone()));
-            }
-        }
+        validate_unique_documents(&documents)?;
         let analysis = ReferenceIndex::analyze_documents(documents.iter().copied());
         let published = documents
             .iter()
@@ -107,18 +101,7 @@ impl AuthoringReport {
             .filter(|document| document.kind == DocumentKind::Guide)
             .map(|document| &document.id)
             .collect();
-        let mut connected = HashSet::new();
-        let mut covered = HashSet::new();
-        for document in &published {
-            for backlink in analysis.index.incoming(&document.id) {
-                connected.insert(&document.id);
-                connected.insert(&backlink.source.0);
-                if guide_ids.contains(&backlink.source.0) {
-                    covered.insert(&document.id);
-                }
-            }
-        }
-
+        let (connected, covered) = document_connections(&analysis.index, &published, &guide_ids);
         let mut findings: Vec<_> = analysis
             .unresolved
             .into_iter()
@@ -178,6 +161,37 @@ impl AuthoringReport {
             .iter()
             .any(|finding| finding.severity == Severity::Error)
     }
+}
+
+fn validate_unique_documents(documents: &[&Document]) -> Result<(), CollectionError> {
+    let mut ids = HashSet::new();
+    for document in documents {
+        crate::validate_collection_document(document)?;
+        if !ids.insert(&document.id) {
+            return Err(CollectionError::DuplicateDocument(document.id.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn document_connections<'a>(
+    index: &'a ReferenceIndex,
+    published: &[&'a Document],
+    guides: &HashSet<&ContentId>,
+) -> (HashSet<&'a ContentId>, HashSet<&'a ContentId>) {
+    let mut connected = HashSet::new();
+    let mut covered = HashSet::new();
+    for document in published {
+        for backlink in index.incoming(&document.id) {
+            connected.insert(&document.id);
+            connected.insert(&backlink.source.0);
+            if guides.contains(&backlink.source.0) {
+                covered.insert(&document.id);
+            }
+        }
+    }
+
+    (connected, covered)
 }
 
 #[cfg(test)]

@@ -325,9 +325,22 @@ fn maps_documents_and_nested_sections_with_script_functions() {
                 id: berlin_document::ComponentId("intro".into()),
                 level: 2,
                 role: None,
-                title: vec![Inline::Text {
-                    value: "Intro".into(),
-                }],
+                title: vec![
+                    Inline::Text {
+                        value: "Intro ".into(),
+                    },
+                    Inline::Emphasis {
+                        content: vec![Inline::Math { tex: "x".into() }],
+                    },
+                    Inline::LineBreak,
+                    Inline::Image {
+                        source: "/illustration.png".into(),
+                        title: None,
+                        description: vec![Inline::Text {
+                            value: "diagram".into(),
+                        }],
+                    },
+                ],
                 blocks: Vec::new(),
             }],
         }],
@@ -360,6 +373,6 @@ fn maps_documents_and_nested_sections_with_script_functions() {
     assert_eq!(role.as_deref(), Some("lead"));
     assert!(matches!(
         title.as_slice(),
-        [Inline::Text { value }] if value == "Intro!"
+        [Inline::Text { value }] if value == "Intro x diagram!"
     ));
 }

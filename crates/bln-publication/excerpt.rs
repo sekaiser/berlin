@@ -319,7 +319,14 @@ pub fn resolve_source_url(destination: &str, original: &Url, mount: Option<&Url>
         validate_public_url(&url)?;
         return Ok(url);
     }
-    let result = if destination.starts_with('/') && !destination.starts_with("//") {
+    let result = join_source_url(destination, original, mount)?;
+    validate_public_url(&result)?;
+    check_source_mount(destination, &result, mount)?;
+    Ok(result)
+}
+
+fn join_source_url(destination: &str, original: &Url, mount: Option<&Url>) -> Result<Url> {
+    if destination.starts_with('/') && !destination.starts_with("//") {
         match mount {
             Some(base) => base.join(destination.trim_start_matches('/')),
             None => original.join(destination),
@@ -327,8 +334,10 @@ pub fn resolve_source_url(destination: &str, original: &Url, mount: Option<&Url>
     } else {
         original.join(destination)
     }
-    .map_err(|e| Diagnostic::new(Code::UnsafeUrl, Stage::Resolution, e.to_string()))?;
-    validate_public_url(&result)?;
+    .map_err(|e| Diagnostic::new(Code::UnsafeUrl, Stage::Resolution, e.to_string()))
+}
+
+fn check_source_mount(destination: &str, result: &Url, mount: Option<&Url>) -> Result<()> {
     if !destination.starts_with("//")
         && let Some(mount) = mount
         && (result.origin() != mount.origin() || !result.path().starts_with(mount.path()))
@@ -339,39 +348,30 @@ pub fn resolve_source_url(destination: &str, original: &Url, mount: Option<&Url>
             "relative source URL escapes its configured mount",
         ));
     }
-    Ok(result)
+    Ok(())
 }
 
 pub fn walk_blocks<'a>(
     blocks: &'a [Block],
     visitor: &mut impl FnMut(&'a Block) -> Result<()>,
 ) -> Result<()> {
-    fn visit<'a>(
-        blocks: &'a [Block],
-        depth: usize,
-        visitor: &mut impl FnMut(&'a Block) -> Result<()>,
-    ) -> Result<()> {
-        if depth > 32 {
-            return Err(limit());
-        }
-        for block in blocks {
-            visitor(block)?;
-            match block {
-                Block::Section { blocks, .. }
-                | Block::Component { blocks, .. }
-                | Block::FootnoteDefinition { blocks, .. }
-                | Block::BlockQuote { blocks } => visit(blocks, depth + 1, visitor)?,
-                Block::List(list) => {
-                    for item in &list.items {
-                        visit(&item.blocks, depth + 1, visitor)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+    visit_blocks(blocks, 1, visitor)
+}
+
+fn visit_blocks<'a>(
+    blocks: &'a [Block],
+    depth: usize,
+    visitor: &mut impl FnMut(&'a Block) -> Result<()>,
+) -> Result<()> {
+    if depth > 32 {
+        return Err(limit());
     }
-    visit(blocks, 1, visitor)?;
+    for block in blocks {
+        visitor(block)?;
+        for children in block.child_blocks() {
+            visit_blocks(children, depth + 1, visitor)?;
+        }
+    }
     Ok(())
 }
 
@@ -380,75 +380,61 @@ pub fn visit_block_inlines(
     block: &Block,
     visitor: &mut impl FnMut(&Inline) -> Result<()>,
 ) -> Result<()> {
-    fn visit(
-        inlines: &[Inline],
-        depth: usize,
-        visitor: &mut impl FnMut(&Inline) -> Result<()>,
-    ) -> Result<()> {
-        if depth > 32 {
-            return Err(limit());
-        }
-        for inline in inlines {
-            visitor(inline)?;
-            match inline {
-                Inline::Emphasis { content }
-                | Inline::Strong { content }
-                | Inline::Strikethrough { content }
-                | Inline::Link { content, .. }
-                | Inline::CrossReference { content, .. } => visit(content, depth + 1, visitor)?,
-                Inline::DocumentLink(link) => visit(&link.content, depth + 1, visitor)?,
-                Inline::Image { description, .. } => visit(description, depth + 1, visitor)?,
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-    match block {
-        Block::Paragraph { content } | Block::Heading { content, .. } => {
-            visit(content, 1, visitor)?
-        }
-        Block::Section { title, .. } => visit(title, 1, visitor)?,
-        Block::Code(code) => {
-            if let Some(caption) = &code.caption {
-                visit(caption, 1, visitor)?;
-            }
-        }
-        Block::Table(table) => {
-            for row in &table.rows {
-                for cell in &row.cells {
-                    visit(cell, 1, visitor)?;
-                }
-            }
-        }
-        _ => {}
+    for passage in block.inline_passages() {
+        visit_inlines(passage, 1, visitor)?;
     }
     Ok(())
 }
 
+fn visit_inlines(
+    inlines: &[Inline],
+    depth: usize,
+    visitor: &mut impl FnMut(&Inline) -> Result<()>,
+) -> Result<()> {
+    if depth > 32 {
+        return Err(limit());
+    }
+    for inline in inlines {
+        visitor(inline)?;
+        if let Some(nested) = inline_children(inline) {
+            visit_inlines(nested, depth + 1, visitor)?;
+        }
+    }
+    Ok(())
+}
+
+fn inline_children(inline: &Inline) -> Option<&[Inline]> {
+    match inline {
+        Inline::Image { description, .. } => Some(description),
+        _ => inline.child_inlines(),
+    }
+}
+
 fn collect_anchors(block: &Block, anchors: &mut BTreeSet<String>) {
+    if let Block::Code(code) = block {
+        collect_code_anchors(code, anchors);
+    } else {
+        anchors.extend(block_anchor(block));
+    }
+}
+
+fn block_anchor(block: &Block) -> Option<String> {
     match block {
-        Block::Section { id, .. } | Block::Component { id, .. } => {
-            anchors.insert(id.0.clone());
+        Block::Section { id, .. } | Block::Component { id, .. } => Some(id.0.clone()),
+        Block::Equation(equation) => Some(equation.id.0.clone()),
+        Block::Heading { id, .. } => id.clone(),
+        Block::FootnoteDefinition { name, .. } => Some(format!("fn-{name}")),
+        _ => None,
+    }
+}
+
+fn collect_code_anchors(code: &berlin_document::CodeBlock, anchors: &mut BTreeSet<String>) {
+    if let Some(id) = &code.references.id {
+        anchors.insert(id.clone());
+    }
+    if let Some(prefix) = &code.references.line_anchor_prefix {
+        for offset in 0..code.value.lines().count() {
+            anchors.insert(format!("{prefix}-{}", code.references.first_line + offset));
         }
-        Block::Equation(e) => {
-            anchors.insert(e.id.0.clone());
-        }
-        Block::Heading { id: Some(id), .. } => {
-            anchors.insert(id.clone());
-        }
-        Block::FootnoteDefinition { name, .. } => {
-            anchors.insert(format!("fn-{name}"));
-        }
-        Block::Code(code) => {
-            if let Some(id) = &code.references.id {
-                anchors.insert(id.clone());
-            }
-            for offset in 0..code.value.lines().count() {
-                if let Some(prefix) = &code.references.line_anchor_prefix {
-                    anchors.insert(format!("{prefix}-{}", code.references.first_line + offset));
-                }
-            }
-        }
-        _ => {}
     }
 }

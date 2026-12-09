@@ -54,6 +54,21 @@ impl DocumentRevision {
             metadata_sha256: digest(&serde_json::to_vec(&document.metadata)?),
         })
     }
+
+    fn validate_identity(&self) -> Result<(), Error> {
+        if self.id.0.trim().is_empty()
+            || self.id.0.chars().any(char::is_control)
+            || self.title.trim().is_empty()
+        {
+            bail!("document inventory requires nonempty titles and valid IDs");
+        }
+        Ok(())
+    }
+
+    fn validate_fingerprints(&self) -> Result<(), Error> {
+        validate_id(&self.content_sha256).context("invalid document content fingerprint")?;
+        validate_id(&self.metadata_sha256).context("invalid document metadata fingerprint")
+    }
 }
 
 impl DocumentInventory {
@@ -91,20 +106,14 @@ impl DocumentInventory {
             .collect::<HashSet<_>>();
         let mut document_paths = HashSet::new();
         for entry in &self.entries {
-            if entry.id.0.trim().is_empty()
-                || entry.id.0.chars().any(char::is_control)
-                || entry.title.trim().is_empty()
-            {
-                bail!("document inventory requires nonempty titles and valid IDs");
-            }
+            entry.validate_identity()?;
             if !paths.contains(entry.path.as_str()) || !document_paths.insert(&entry.path) {
                 bail!(
                     "document '{}' must identify a unique file in the release",
                     entry.id.0
                 );
             }
-            validate_id(&entry.content_sha256).context("invalid document content fingerprint")?;
-            validate_id(&entry.metadata_sha256).context("invalid document metadata fingerprint")?;
+            entry.validate_fingerprints()?;
         }
         Ok(())
     }

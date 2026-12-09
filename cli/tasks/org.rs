@@ -135,52 +135,138 @@ fn run_ox_hugo(
 ) -> Result<(), Error> {
     std::fs::create_dir_all(output_root.join("content").join(section))?;
     std::fs::create_dir_all(output_root.join("static"))?;
-
-    let emacs = std::env::var("BERLIN_EMACS").unwrap_or_else(|_| "emacs".into());
-    let bundled = tempfile::tempdir()?;
-    let script = bundled.path().join("export.el");
-    if let Some(override_path) = exporter_override(project.root()) {
-        let parent = override_path.parent().context("exporter has no parent")?;
-        for name in ["export.el", "references.el", "code-results.el"] {
-            let source = parent.join(name);
-            if source.is_file() {
-                let bytes = std::fs::read(&source)?;
-                std::fs::write(bundled.path().join(name), &bytes)?;
-                consumed.push(super::receipt::ConsumedInput::new(
-                    source,
-                    format!("org-exporter/{name}"),
-                    &bytes,
-                ));
-            }
-        }
-    } else {
-        std::fs::write(&script, DEFAULT_EXPORTER)?;
-        std::fs::write(
-            bundled.path().join("references.el"),
-            include_str!("../../support/ox-hugo/references.el"),
-        )?;
-        std::fs::write(
-            bundled.path().join("code-results.el"),
-            include_str!("../../support/ox-hugo/code-results.el"),
-        )?;
-    }
-    let input_snapshot = bundled.path().join("inputs.json");
+    let workspace = ExportWorkspace::stage(project, captured, consumed)?;
+    workspace.export(output_root, section, exports)?;
+    let source_map = workspace.source_map.path();
     if let Some(captured) = captured {
-        let inputs=captured.iter().map(|source|Ok((source.path.canonicalize()?.to_string_lossy().into_owned(),serde_json::json!({"text":source.text,"sha256":origins::digest(source.text.as_bytes())})))).collect::<Result<std::collections::BTreeMap<_,_>,Error>>()?;
-        std::fs::write(&input_snapshot, serde_json::to_vec(&inputs)?)?;
+        verify_exporter_inputs(captured, source_map)?;
     }
-    let source_map = tempfile::NamedTempFile::new()?;
-    let mut command = Command::new(&emacs);
+    // Navigation is optional and local. Exact export hashes keep a failed
+    // transaction's maps inert.
+    if let Err(error) = store_origins(project, exports, source_map) {
+        log::warn!("Exported Markdown, but could not store Org navigation: {error:#}");
+    }
+    Ok(())
+}
+
+struct ExportWorkspace {
+    _directory: tempfile::TempDir,
+    adapter: PathBuf,
+    input_snapshot: Option<PathBuf>,
+    source_map: tempfile::NamedTempFile,
+}
+
+impl ExportWorkspace {
+    fn stage(
+        project: &crate::project::Project,
+        captured: Option<&[SourceFile]>,
+        consumed: &mut Vec<super::receipt::ConsumedInput>,
+    ) -> Result<Self, Error> {
+        let directory = tempfile::tempdir()?;
+        let adapter = stage_exporter(project, directory.path(), consumed)?;
+        let input_snapshot = captured
+            .map(|sources| write_input_snapshot(directory.path(), sources))
+            .transpose()?;
+        let source_map = tempfile::NamedTempFile::new()?;
+        Ok(Self {
+            _directory: directory,
+            adapter,
+            input_snapshot,
+            source_map,
+        })
+    }
+
+    fn export(&self, output_root: &Path, section: &str, exports: &[Export]) -> Result<(), Error> {
+        let emacs = std::env::var("BERLIN_EMACS").unwrap_or_else(|_| "emacs".into());
+        run_exporter(
+            &emacs,
+            &self.adapter,
+            output_root,
+            section,
+            exports,
+            self.input_snapshot.as_deref(),
+            self.source_map.path(),
+        )
+    }
+}
+
+fn stage_exporter(
+    project: &crate::project::Project,
+    workspace: &Path,
+    consumed: &mut Vec<super::receipt::ConsumedInput>,
+) -> Result<PathBuf, Error> {
+    let script = workspace.join("export.el");
+    if let Some(override_path) = exporter_override(project.root()) {
+        stage_local_exporter(&override_path, workspace, consumed)?;
+    } else {
+        for (name, source) in [
+            ("export.el", DEFAULT_EXPORTER),
+            (
+                "references.el",
+                include_str!("../../support/ox-hugo/references.el"),
+            ),
+            (
+                "code-results.el",
+                include_str!("../../support/ox-hugo/code-results.el"),
+            ),
+        ] {
+            std::fs::write(workspace.join(name), source)?;
+        }
+    }
+    Ok(script)
+}
+
+fn stage_local_exporter(
+    override_path: &Path,
+    workspace: &Path,
+    consumed: &mut Vec<super::receipt::ConsumedInput>,
+) -> Result<(), Error> {
+    let parent = override_path.parent().context("exporter has no parent")?;
+    for name in ["export.el", "references.el", "code-results.el"] {
+        let source = parent.join(name);
+        if source.is_file() {
+            let bytes = std::fs::read(&source)?;
+            std::fs::write(workspace.join(name), &bytes)?;
+            consumed.push(super::receipt::ConsumedInput::new(
+                source,
+                format!("org-exporter/{name}"),
+                &bytes,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_input_snapshot(workspace: &Path, captured: &[SourceFile]) -> Result<PathBuf, Error> {
+    let inputs = captured.iter().map(|source| {
+        let path = source.path.canonicalize()?.to_string_lossy().into_owned();
+        Ok((path, serde_json::json!({"text":source.text,"sha256":origins::digest(source.text.as_bytes())})))
+    }).collect::<Result<std::collections::BTreeMap<_, _>, Error>>()?;
+    let input_snapshot = workspace.join("inputs.json");
+    std::fs::write(&input_snapshot, serde_json::to_vec(&inputs)?)?;
+    Ok(input_snapshot)
+}
+
+fn run_exporter(
+    emacs: &str,
+    script: &Path,
+    output_root: &Path,
+    section: &str,
+    exports: &[Export],
+    input_snapshot: Option<&Path>,
+    source_map: &Path,
+) -> Result<(), Error> {
+    let mut command = Command::new(emacs);
     command
-        .env("BERLIN_ORG_SOURCE_MAP", source_map.path())
+        .env("BERLIN_ORG_SOURCE_MAP", source_map)
         .arg("--batch")
         .arg("--load")
-        .arg(&script)
+        .arg(script)
         .arg("--berlin-export-org")
         .arg(output_root)
         .arg(section);
-    if captured.is_some() {
-        command.env("BERLIN_ORG_INPUT_SNAPSHOT", &input_snapshot);
+    if let Some(input_snapshot) = input_snapshot {
+        command.env("BERLIN_ORG_INPUT_SNAPSHOT", input_snapshot);
     }
     command.args(exports.iter().map(|export| &export.source));
 
@@ -190,25 +276,21 @@ fn run_ox_hugo(
     if !status.success() {
         bail!("Ox-Hugo export failed with {status}");
     }
-    if let Some(captured) = captured {
-        let emitted: origins::ExportOrigins =
-            serde_json::from_slice(&std::fs::read(source_map.path())?)
-                .context("Org exporter must report consumed source snapshots")?;
-        for source in captured {
-            let emitted = emitted
-                .documents
-                .iter()
-                .find(|origin| origin.source.canonicalize().ok() == source.path.canonicalize().ok())
-                .context("Org exporter omitted a captured source")?;
-            if emitted.source_hash != origins::digest(source.text.as_bytes()) {
-                bail!("Org exporter did not consume the captured source snapshot");
-            }
+    Ok(())
+}
+
+fn verify_exporter_inputs(captured: &[SourceFile], source_map: &Path) -> Result<(), Error> {
+    let emitted: origins::ExportOrigins = serde_json::from_slice(&std::fs::read(source_map)?)
+        .context("Org exporter must report consumed source snapshots")?;
+    for source in captured {
+        let emitted = emitted
+            .documents
+            .iter()
+            .find(|origin| origin.source.canonicalize().ok() == source.path.canonicalize().ok())
+            .context("Org exporter omitted a captured source")?;
+        if emitted.source_hash != origins::digest(source.text.as_bytes()) {
+            bail!("Org exporter did not consume the captured source snapshot");
         }
-    }
-    // Navigation is optional and local. A missing/old adapter must not prevent
-    // publication; exact export hashes keep a failed transaction's maps inert.
-    if let Err(error) = store_origins(project, exports, source_map.path()) {
-        log::warn!("Exported Markdown, but could not store Org navigation: {error:#}");
     }
     Ok(())
 }
@@ -223,28 +305,41 @@ fn store_origins(
         bail!("Unsupported Org origin schema");
     }
     for mut origin in origins.documents {
-        let source = origin.source.canonicalize()?;
-        let markdown = origin.markdown.canonicalize()?;
-        let export = exports
-            .iter()
-            .find(|export| {
-                export
-                    .destination
-                    .canonicalize()
-                    .is_ok_and(|path| path == markdown)
-                    && export
-                        .source
-                        .canonicalize()
-                        .is_ok_and(|path| path == source)
-            })
-            .context("Org origin does not match a declared export")?;
-        if origins::digest(&std::fs::read(&export.destination)?) != origin.markdown_hash
-            || origins::digest(&std::fs::read(&export.source)?) != origin.source_hash
-        {
-            bail!("Org or Markdown changed while exporting source navigation");
-        }
+        let export = matching_export(exports, &origin)?;
         origin.source = export.source.clone();
         origins::store(project, &export.published_path, origin)?;
+    }
+    Ok(())
+}
+
+fn matching_export<'a>(
+    exports: &'a [Export],
+    origin: &origins::ExportOrigin,
+) -> Result<&'a Export, Error> {
+    let source = origin.source.canonicalize()?;
+    let markdown = origin.markdown.canonicalize()?;
+    let export = exports
+        .iter()
+        .find(|export| {
+            export
+                .destination
+                .canonicalize()
+                .is_ok_and(|path| path == markdown)
+                && export
+                    .source
+                    .canonicalize()
+                    .is_ok_and(|path| path == source)
+        })
+        .context("Org origin does not match a declared export")?;
+    verify_origin_bytes(export, origin)?;
+    Ok(export)
+}
+
+fn verify_origin_bytes(export: &Export, origin: &origins::ExportOrigin) -> Result<(), Error> {
+    if origins::digest(&std::fs::read(&export.destination)?) != origin.markdown_hash
+        || origins::digest(&std::fs::read(&export.source)?) != origin.source_hash
+    {
+        bail!("Org or Markdown changed while exporting source navigation");
     }
     Ok(())
 }

@@ -61,17 +61,20 @@ fn note(root: &Path, id: &str, title: &str, fields: &str, body: &str) {
     fs::write(root.join("content").join(format!("{id}.md")), format!("---\nid: {id}\ntitle: {title}\nauthor: [Author]\ndescription: Summary\ndate: 2026-09-08\n{fields}---\n{body}\n")).unwrap();
 }
 
-fn run(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_bln"))
+fn berlin(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bln"));
+    command
         .env("BERLIN_DIR", root)
         .env(
             "BERLIN_THEME_DIR",
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../themes"),
         )
-        .env("PATH", root.join("no-external-tools"))
-        .args(args)
-        .output()
-        .unwrap()
+        .env("PATH", root.join("no-external-tools"));
+    command
+}
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    berlin(root).args(args).output().unwrap()
 }
 
 fn success(output: Output) -> String {
@@ -441,4 +444,41 @@ fn document_inventory_is_bound_to_release_identity() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("release manifest does not match its ID")
     );
+}
+
+#[test]
+fn merged_documents_keep_their_own_routes_and_apply_the_external_link_policy() {
+    let root = fixture();
+    let root = root.path();
+    note(
+        root,
+        "welcome",
+        "Welcome",
+        "",
+        "[Reference](https://reference.test/doc).",
+    );
+    let script = PIPELINE
+        .replace(
+            r#"let source = map_documents(documents(load_markdown("content/*.md")), Fn("edit"));"#,
+            r#"
+    let first = documents(load_markdown("content/note.md").named("first_source")).named("first_document");
+    let second = documents(load_markdown("content/welcome.md").named("second_source")).named("second_document");
+    let source = merge_documents(first, second);
+"#,
+        )
+        .replace(
+            r#"theme:"@notebook",url: "https://example.com""#,
+            r#"theme:"@notebook",url: "https://example.com", external_links_new_tab: true"#,
+        );
+    fs::write(root.join("berlin.pipeline.rhai"), script).unwrap();
+    success(run(root, &["build"]));
+    assert!(root.join("_site/notes/note.html").is_file());
+    let html = fs::read_to_string(root.join("_site/notes/welcome.html")).unwrap();
+    let link = html
+        .split_once(r#"href="https://reference.test/doc""#)
+        .unwrap()
+        .1;
+    let attributes = link.split_once('>').unwrap().0;
+    assert!(attributes.contains(r#"target="_blank""#));
+    assert!(attributes.contains("noopener"));
 }

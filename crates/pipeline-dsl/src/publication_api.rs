@@ -510,51 +510,116 @@ fn charge_site(
 
 // Check borrowed Rhai arrays before serde copies their strings into Rust Vecs.
 fn preflight_query(query: &rhai::Map, catalog: &PublicationCatalog) -> ScriptResult<()> {
-    let mut terms = 0usize;
-    let resources = &catalog.options().resource_limits;
-    for (key, value) in query {
-        let array_limit = match key.as_str() {
-            "ids" => Some(catalog.limits().query_sources),
-            "origins_any" | "kinds_any" | "topics_all" | "topics_any" | "topics_none"
-            | "capabilities_all" => Some(resources.query_terms),
-            "author_text" | "source_namespace" | "order" | "published_from" | "published_to"
-            | "added_from" | "added_to" | "limit" => None,
-            _ => return Err(failure("InvalidQuery: unknown query field")),
+    let mut query_budget = QueryPreflight { catalog, terms: 0 };
+    for (name, value) in query {
+        let field = QueryField::parse(name.as_str())?;
+        if !value.is_unit() {
+            query_budget.check(field, value)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum QueryField {
+    Ids,
+    Terms,
+    Text,
+    Limit,
+}
+
+impl QueryField {
+    fn parse(name: &str) -> ScriptResult<Self> {
+        const TERMS: &[&str] = &[
+            "origins_any",
+            "kinds_any",
+            "topics_all",
+            "topics_any",
+            "topics_none",
+            "capabilities_all",
+        ];
+        const TEXT: &[&str] = &[
+            "author_text",
+            "source_namespace",
+            "order",
+            "published_from",
+            "published_to",
+            "added_from",
+            "added_to",
+        ];
+        match name {
+            "ids" => Ok(Self::Ids),
+            "limit" => Ok(Self::Limit),
+            name if TERMS.contains(&name) => Ok(Self::Terms),
+            name if TEXT.contains(&name) => Ok(Self::Text),
+            _ => Err(failure("InvalidQuery: unknown query field")),
+        }
+    }
+}
+
+struct QueryPreflight<'a> {
+    catalog: &'a PublicationCatalog,
+    terms: usize,
+}
+
+impl QueryPreflight<'_> {
+    fn check(&mut self, field: QueryField, value: &Dynamic) -> ScriptResult<()> {
+        match field {
+            QueryField::Ids | QueryField::Terms => self.check_array(field, value),
+            QueryField::Text => Self::check_string(value),
+            QueryField::Limit => Ok(()),
+        }
+    }
+
+    fn max_terms(&self) -> usize {
+        self.catalog.options().resource_limits.query_terms
+    }
+
+    fn check_array(&mut self, field: QueryField, value: &Dynamic) -> ScriptResult<()> {
+        let values = value
+            .read_lock::<rhai::Array>()
+            .ok_or_else(|| failure("InvalidQuery: expected query array"))?;
+        let ids = matches!(field, QueryField::Ids);
+        let maximum = if ids {
+            self.catalog.limits().query_sources
+        } else {
+            self.max_terms()
         };
-        if value.is_unit() {
-            continue;
+        if values.len() > maximum {
+            return Err(failure("ResourceLimit: query array count exceeded"));
         }
-        if let Some(maximum) = array_limit {
-            let values = value
-                .read_lock::<rhai::Array>()
-                .ok_or_else(|| failure("InvalidQuery: expected query array"))?;
-            if values.len() > maximum {
-                return Err(failure("ResourceLimit: query array count exceeded"));
-            }
-            if key != "ids" {
-                terms = terms
-                    .checked_add(values.len())
-                    .ok_or_else(|| failure("ResourceLimit: query term overflow"))?;
-            }
-            if terms > resources.query_terms {
-                return Err(failure("ResourceLimit: query term count exceeded"));
-            }
-            for item in values.iter() {
-                let text = item
-                    .read_lock::<ImmutableString>()
-                    .ok_or_else(|| failure("InvalidQuery: query arrays contain strings only"))?;
-                if text.len() > 267 {
-                    return Err(failure("ResourceLimit: query term string exceeded"));
-                }
-            }
-        } else if key != "limit" {
-            let text = value
-                .read_lock::<ImmutableString>()
-                .ok_or_else(|| failure("InvalidQuery: expected query string"))?;
-            if text.len() > 256 {
-                return Err(failure("ResourceLimit: query string exceeded"));
-            }
+        self.add_terms(if ids { 0 } else { values.len() })?;
+        values.iter().try_for_each(check_query_term)
+    }
+
+    fn add_terms(&mut self, count: usize) -> ScriptResult<()> {
+        self.terms = self
+            .terms
+            .checked_add(count)
+            .ok_or_else(|| failure("ResourceLimit: query term overflow"))?;
+        if self.terms > self.max_terms() {
+            return Err(failure("ResourceLimit: query term count exceeded"));
         }
+        Ok(())
+    }
+
+    fn check_string(value: &Dynamic) -> ScriptResult<()> {
+        let text = value
+            .read_lock::<ImmutableString>()
+            .ok_or_else(|| failure("InvalidQuery: expected query string"))?;
+        if text.len() > 256 {
+            return Err(failure("ResourceLimit: query string exceeded"));
+        }
+        Ok(())
+    }
+}
+
+fn check_query_term(value: &Dynamic) -> ScriptResult<()> {
+    let text = value
+        .read_lock::<ImmutableString>()
+        .ok_or_else(|| failure("InvalidQuery: query arrays contain strings only"))?;
+    if text.len() > 267 {
+        return Err(failure("ResourceLimit: query term string exceeded"));
     }
     Ok(())
 }
@@ -594,6 +659,39 @@ impl PropertyPreflight<'_> {
         }
         Ok(())
     }
+    fn resource(&mut self, reference: &ResourceRef) -> ScriptResult<()> {
+        self.string(reference.id.as_str())?;
+        for hash in [
+            &reference.expected_revision,
+            &reference.expected_source_hash,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.string(hash)?;
+        }
+        Ok(())
+    }
+
+    fn excerpt(&mut self, excerpt: &ExcerptRef) -> ScriptResult<()> {
+        self.source(&excerpt.source)?;
+        excerpt
+            .section
+            .as_deref()
+            .map_or(Ok(()), |section| self.string(section))
+    }
+
+    fn array(&mut self, values: &rhai::Array, depth: usize) -> ScriptResult<()> {
+        if values.len() > self.limits.query_sources {
+            return Err(failure(
+                "ResourceLimit: native property list budget exceeded before decoding",
+            ));
+        }
+        values
+            .iter()
+            .try_for_each(|value| self.value(value, depth + 1))
+    }
+
     fn value(&mut self, value: &Dynamic, depth: usize) -> ScriptResult<()> {
         if depth > self.limits.depth {
             return Err(failure(
@@ -607,37 +705,15 @@ impl PropertyPreflight<'_> {
             return self.source(&source);
         }
         if let Some(reference) = value.read_lock::<ResourceRef>() {
-            self.string(reference.id.as_str())?;
-            for hash in [
-                &reference.expected_revision,
-                &reference.expected_source_hash,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                self.string(hash)?;
-            }
-            return Ok(());
+            return self.resource(&reference);
         }
         if let Some(excerpt) = value.read_lock::<ExcerptRef>() {
-            self.source(&excerpt.source)?;
-            if let Some(section) = &excerpt.section {
-                self.string(section)?;
-            }
-            return Ok(());
+            return self.excerpt(&excerpt);
         }
         if let Some(values) = value.read_lock::<rhai::Array>() {
-            if values.len() > self.limits.query_sources {
-                return Err(failure(
-                    "ResourceLimit: native property list budget exceeded before decoding",
-                ));
-            }
-            for value in values.iter() {
-                self.value(value, depth + 1)?;
-            }
-            return Ok(());
+            return self.array(&values, depth);
         }
-        if value.is::<bool>() || value.is::<rhai::INT>() || value.is_unit() {
+        if is_scalar(value) {
             return self.bytes(8);
         }
         Err(failure(
@@ -646,10 +722,27 @@ impl PropertyPreflight<'_> {
     }
 }
 
+fn is_scalar(value: &Dynamic) -> bool {
+    value.is::<bool>() || value.is::<rhai::INT>() || value.is_unit()
+}
+
 fn decode(value: Dynamic, depth: usize) -> ScriptResult<Property> {
     if depth > 32 {
         return Err(failure("ResourceLimit: native property nesting exceeded"));
     }
+    if value.is::<rhai::Array>() {
+        return Ok(Property::List(
+            value
+                .cast::<rhai::Array>()
+                .into_iter()
+                .map(|value| decode(value, depth + 1))
+                .collect::<ScriptResult<_>>()?,
+        ));
+    }
+    decode_scalar(value)
+}
+
+fn decode_scalar(value: Dynamic) -> ScriptResult<Property> {
     if value.is::<ContentRef>() {
         return Ok(Property::Source(value.cast()));
     }
@@ -671,15 +764,6 @@ fn decode(value: Dynamic, depth: usize) -> ScriptResult<Property> {
     if value.is_unit() {
         return Ok(Property::None);
     }
-    if value.is::<rhai::Array>() {
-        return Ok(Property::List(
-            value
-                .cast::<rhai::Array>()
-                .into_iter()
-                .map(|value| decode(value, depth + 1))
-                .collect::<ScriptResult<_>>()?,
-        ));
-    }
     Err(failure(
         "InvalidProperty: supported values are strings, booleans, integers, native references, arrays and ()",
     ))
@@ -700,19 +784,52 @@ fn make_view(
 ) -> ScriptResult<ScriptFragment> {
     let state = state(context)?;
     let limits = state.0.borrow().limits.clone();
+    preflight_component(
+        &limits,
+        state.0.borrow().bytes,
+        &props,
+        slots.keys().map(|name| name.as_str()),
+    )?;
+    let mut call = decode_component(key, props)?;
+    let mut slots = ExpandedSlots::decode(slots, &limits)?;
+    normalize_slots(&state, &mut call, &mut slots.children)?;
+    let bytes = charge_component(&state, &call, &slots.shape)?;
+    Ok(ScriptFragment {
+        view: Arc::new(ScriptNode {
+            component: call.component,
+            key: call.key,
+            properties: call.properties,
+            slots: slots.children,
+        }),
+        nodes: slots.shape.nodes,
+        bytes,
+        depth: slots.shape.depth,
+    })
+}
+
+fn preflight_component<'a>(
+    limits: &PublicationLimits,
+    used_bytes: usize,
+    props: &rhai::Map,
+    slot_names: impl Iterator<Item = &'a str>,
+) -> ScriptResult<()> {
     let mut preflight = PropertyPreflight {
-        limits: &limits,
-        remaining: limits.property_bytes.saturating_sub(state.0.borrow().bytes),
+        limits,
+        remaining: limits.property_bytes.saturating_sub(used_bytes),
     };
-    for (name, value) in &props {
+    for (name, value) in props {
         if name != "key" {
             preflight.string(name)?;
         }
         preflight.value(value, 1)?;
     }
-    for name in slots.keys() {
+    for name in slot_names {
         preflight.string(name)?;
     }
+    Ok(())
+}
+
+fn decode_component(key: ImmutableString, props: rhai::Map) -> ScriptResult<ComponentCall> {
     let mut call = ComponentCall::new(key.as_str().parse().map_err(failure)?);
     for (name, value) in props {
         if name == "key" {
@@ -724,36 +841,87 @@ fn make_view(
             call.properties.insert(name.into(), decode(value, 1)?);
         }
     }
-    let mut expanded_nodes = 1usize;
-    let mut expanded_bytes = 0usize;
-    let mut depth = 1usize;
-    let mut edges = 0usize;
-    let mut shared_slots = BTreeMap::<String, Vec<ScriptFragment>>::new();
-    for (name, value) in slots {
-        let array = value
-            .try_cast::<rhai::Array>()
-            .ok_or_else(|| failure("slot values must be arrays of fragments"))?;
-        let mut children = Vec::new();
-        for value in array {
-            let fragment = value
-                .try_cast::<ScriptFragment>()
-                .ok_or_else(|| failure("slots require ViewFragment values"))?;
-            expanded_nodes = expanded_nodes.saturating_add(fragment.nodes);
-            expanded_bytes = expanded_bytes.saturating_add(fragment.bytes);
-            depth = depth.max(fragment.depth.saturating_add(1));
-            if expanded_nodes > limits.occurrences
-                || expanded_bytes > limits.property_bytes
-                || depth > limits.depth
-            {
-                return Err(failure(
-                    "ResourceLimit: expanded native slot budget exceeded",
-                ));
-            }
-            edges = edges.saturating_add(1);
-            children.push(fragment);
+    Ok(call)
+}
+
+struct SlotShape {
+    nodes: usize,
+    bytes: usize,
+    depth: usize,
+    edges: usize,
+}
+
+impl SlotShape {
+    fn root() -> Self {
+        Self {
+            nodes: 1,
+            bytes: 0,
+            depth: 1,
+            edges: 0,
         }
-        shared_slots.insert(name.into(), children);
     }
+
+    fn include(
+        &mut self,
+        fragment: &ScriptFragment,
+        limits: &PublicationLimits,
+    ) -> ScriptResult<()> {
+        self.nodes = self.nodes.saturating_add(fragment.nodes);
+        self.bytes = self.bytes.saturating_add(fragment.bytes);
+        self.depth = self.depth.max(fragment.depth.saturating_add(1));
+        if self.nodes > limits.occurrences
+            || self.bytes > limits.property_bytes
+            || self.depth > limits.depth
+        {
+            return Err(failure(
+                "ResourceLimit: expanded native slot budget exceeded",
+            ));
+        }
+        self.edges = self.edges.saturating_add(1);
+        Ok(())
+    }
+}
+
+struct ExpandedSlots {
+    children: BTreeMap<String, Vec<ScriptFragment>>,
+    shape: SlotShape,
+}
+
+impl ExpandedSlots {
+    fn decode(slots: rhai::Map, limits: &PublicationLimits) -> ScriptResult<Self> {
+        let mut shape = SlotShape::root();
+        let mut children = BTreeMap::new();
+        for (name, value) in slots {
+            children.insert(name.into(), decode_slot(value, limits, &mut shape)?);
+        }
+        Ok(Self { children, shape })
+    }
+}
+
+fn decode_slot(
+    value: Dynamic,
+    limits: &PublicationLimits,
+    shape: &mut SlotShape,
+) -> ScriptResult<Vec<ScriptFragment>> {
+    let array = value
+        .try_cast::<rhai::Array>()
+        .ok_or_else(|| failure("slot values must be arrays of fragments"))?;
+    let mut children = Vec::new();
+    for value in array {
+        let fragment = value
+            .try_cast::<ScriptFragment>()
+            .ok_or_else(|| failure("slots require ViewFragment values"))?;
+        shape.include(&fragment, limits)?;
+        children.push(fragment);
+    }
+    Ok(children)
+}
+
+fn normalize_slots(
+    state: &ComposerState,
+    call: &mut ComponentCall,
+    shared_slots: &mut BTreeMap<String, Vec<ScriptFragment>>,
+) -> ScriptResult<()> {
     let counts = shared_slots
         .iter()
         .map(|(name, children)| (name.clone(), children.len()))
@@ -776,15 +944,23 @@ fn make_view(
         shared_slots.entry(name.clone()).or_default();
         call.slots.insert(name.clone(), ViewFragment::default());
     }
+    Ok(())
+}
+
+fn charge_component(
+    state: &ComposerState,
+    call: &ComponentCall,
+    shape: &SlotShape,
+) -> ScriptResult<usize> {
     let mut budget = state
         .0
         .try_borrow_mut()
         .map_err(|_| failure("composer budget already borrowed"))?;
     let own_bytes = call.own_property_bytes(&budget.limits).map_err(failure)?;
-    let bytes = expanded_bytes.saturating_add(own_bytes);
+    let bytes = shape.bytes.saturating_add(own_bytes);
     budget.nodes = budget.nodes.saturating_add(1);
     budget.bytes = budget.bytes.saturating_add(own_bytes);
-    budget.edges = budget.edges.saturating_add(edges);
+    budget.edges = budget.edges.saturating_add(shape.edges);
     if budget.nodes > budget.limits.occurrences
         || budget.bytes > budget.limits.property_bytes
         || bytes > budget.limits.property_bytes
@@ -798,18 +974,9 @@ fn make_view(
             "ResourceLimit: cumulative native composition budget exceeded",
         ));
     }
-    Ok(ScriptFragment {
-        view: Arc::new(ScriptNode {
-            component: call.component,
-            key: call.key,
-            properties: call.properties,
-            slots: shared_slots,
-        }),
-        nodes: expanded_nodes,
-        bytes,
-        depth,
-    })
+    Ok(bytes)
 }
+
 fn publication(
     context: NativeCallContext<'_>,
     metadata: rhai::Map,

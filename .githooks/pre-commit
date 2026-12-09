@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+# Git runs this hook from the worktree root.
+set -- '*.rs' Cargo.toml Cargo.lock clippy.toml rust-toolchain rust-toolchain.toml \
+    .cargo .cargo-crap.toml flake.nix flake.lock cli crates \
+    support/fixtures support/ox-hugo themes/notebook \
+    .githooks/pre-commit tools/check-crap
+
+if git diff --cached --quiet -- "$@"; then
+    exit 0
+fi
+
+if ! git diff --quiet -- "$@"; then
+    printf '%s\n' 'Stage or set aside unstaged build inputs before running the CRAP check.' >&2
+    git diff --name-only -- "$@" >&2
+    exit 1
+fi
+
+untracked=$(git ls-files --others --exclude-standard -- "$@")
+if [ -n "$untracked" ]; then
+    printf 'Stage or move these untracked build inputs before running the CRAP check:\n%s\n' "$untracked" >&2
+    exit 1
+fi
+
+# Tests may create their own repositories. Release this checkout's Git context.
+git_variables=$(git rev-parse --local-env-vars)
+for variable in $git_variables; do
+    unset "$variable"
+done
+
+if command -v nix >/dev/null 2>&1; then
+    exec nix develop .#quality --no-write-lock-file --command ./tools/check-crap
+fi
+
+exec ./tools/check-crap

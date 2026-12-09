@@ -37,40 +37,50 @@ pub struct GiscusConfig {
 
 impl GiscusConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
-        let parts = self.repo.split('/').collect::<Vec<_>>();
-        if parts.len() != 2
-            || parts.iter().any(|part| {
-                part.is_empty()
-                    || *part == "."
-                    || *part == ".."
-                    || !part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-            })
-        {
+        if !self.repo.split_once('/').is_some_and(|(owner, repo)| {
+            valid_repository_component(owner) && valid_repository_component(repo)
+        }) {
             return Err("giscus repo must be an owner/repository name");
         }
-        if [&self.repo_id, &self.category_id].iter().any(|id| {
-            id.is_empty()
-                || !id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_=/+".contains(&byte))
-        }) {
+        if ![self.repo_id.as_str(), self.category_id.as_str()]
+            .into_iter()
+            .all(valid_github_node_id)
+        {
             return Err("giscus repository and category IDs must be nonempty GitHub node IDs");
         }
         if self.category.trim().is_empty() || self.category.chars().any(char::is_control) {
             return Err("giscus category must be nonempty and contain no control characters");
         }
-        if let Some(theme) = &self.theme
-            && (theme.scheme() != "https"
-                || theme.host_str().is_none()
-                || !theme.username().is_empty()
-                || theme.password().is_some())
+        if self
+            .theme
+            .as_ref()
+            .is_some_and(|theme| !valid_giscus_theme(theme))
         {
             return Err("giscus theme must be an HTTPS URL without credentials");
         }
         Ok(())
     }
+}
+
+fn valid_repository_component(part: &str) -> bool {
+    !["", ".", ".."].contains(&part)
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+fn valid_github_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_=/+".contains(&byte))
+}
+
+fn valid_giscus_theme(theme: &Url) -> bool {
+    theme.scheme() == "https"
+        && theme.host_str().is_some()
+        && theme.username().is_empty()
+        && theme.password().is_none()
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

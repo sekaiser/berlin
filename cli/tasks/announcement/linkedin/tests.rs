@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-struct Fake {
+pub(super) struct Fake {
     responses: VecDeque<Result<Response, &'static str>>,
     calls: Vec<(String, String, Vec<u8>)>,
 }
@@ -30,14 +30,14 @@ impl Transport for Fake {
             .map_err(anyhow::Error::msg)
     }
 }
-fn response(status: u16, body: Value) -> Result<Response, &'static str> {
+pub(super) fn response(status: u16, body: Value) -> Result<Response, &'static str> {
     Ok(Response {
         status,
         body,
         headers: BTreeMap::new(),
     })
 }
-fn identity(member: &str) -> Result<Response, &'static str> {
+pub(super) fn identity(member: &str) -> Result<Response, &'static str> {
     response(200, json!({"sub":member,"name":"Personal Member"}))
 }
 fn posted() -> Result<Response, &'static str> {
@@ -47,7 +47,7 @@ fn posted() -> Result<Response, &'static str> {
         headers: BTreeMap::from([("x-restli-id".into(), "urn:li:share:123456".into())]),
     })
 }
-fn fake(responses: Vec<Result<Response, &'static str>>) -> Fake {
+pub(super) fn fake(responses: Vec<Result<Response, &'static str>>) -> Fake {
     Fake {
         responses: responses.into(),
         calls: vec![],
@@ -107,6 +107,30 @@ fn fixture(image: bool) -> (tempfile::TempDir, Project, Snapshot) {
     .unwrap();
     (root, project, snapshot)
 }
+#[test]
+fn image_delivery_reads_only_the_approved_local_teaser() {
+    let (root, project, snapshot) = fixture(true);
+    let source = Source {
+        directory: "draft".into(),
+        document: snapshot.document.id.0.clone(),
+        account: snapshot.account.clone(),
+        channel: "linkedin".into(),
+    };
+    let directory = root.path().join(&source.directory);
+    std::fs::create_dir(&directory).unwrap();
+    let filename = snapshot.image.as_ref().unwrap().filename().unwrap();
+    let file = directory.join(filename);
+    std::fs::write(&file, b"image bytes").unwrap();
+    assert_eq!(
+        publish::image_bytes(&project, &source, &snapshot)
+            .unwrap()
+            .as_deref(),
+        Some(b"image bytes".as_slice())
+    );
+    std::fs::write(&file, b"changed image").unwrap();
+    assert!(publish::image_bytes(&project, &source, &snapshot).is_err());
+}
+
 #[test]
 fn image_publication_uses_approved_bytes_alt_and_member_then_commits_receipt_with_report() {
     let (_root, project, snapshot) = fixture(true);
@@ -255,6 +279,43 @@ fn lost_response_blocks_retry_and_user_reconciliation_is_not_api_verification() 
     );
     crate::tasks::state::status(&project).unwrap();
 }
+#[test]
+fn reconciliation_preserves_an_existing_report_and_refuses_a_different_post() {
+    let (_root, project, snapshot) = fixture(false);
+    let mut remote = fake(vec![identity("personal"), Err("lost response")]);
+    assert!(publish::deliver_with(&project, &snapshot, "token", None, &mut remote).is_err());
+    let id = snapshot.id().unwrap();
+    let post = "urn:li:share:123456";
+    let report = super::super::Publication {
+        schema_version: 1,
+        review_id: id.clone(),
+        post_url: post_url(post).unwrap(),
+        evidence: Evidence::UserReported,
+        recorded_at_unix_seconds: 1,
+    };
+    let db = crate::tasks::state::Store::open(project.root()).unwrap();
+    db.insert("reports", &id, &report).unwrap();
+    let prior = db.delivery_events(Some(&id)).unwrap().len();
+    let error = reconcile(&project, &id, "urn:li:share:999999", true, None).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("publication URL already recorded differently")
+    );
+    assert_eq!(db.delivery_events(Some(&id)).unwrap().len(), prior);
+    assert_eq!(
+        reconcile(&project, &id, post, true, None).unwrap().state,
+        "reported"
+    );
+    let history = db.history().unwrap();
+    let saved = history[0].publication.as_ref().unwrap();
+    assert_eq!(saved.post_url, report.post_url);
+    assert_eq!(
+        saved.recorded_at_unix_seconds,
+        report.recorded_at_unix_seconds
+    );
+}
+
 #[test]
 fn image_upload_is_restricted_to_linkedin_and_failure_never_submits_a_post() {
     for url in [

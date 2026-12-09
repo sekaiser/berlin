@@ -12,9 +12,8 @@ use std::env;
 
 use anyhow::Error;
 
-use crate::args::BerlinSubcommand;
-use crate::args::Flags;
-use crate::args::flags_from_vec;
+use crate::args::{BerlinSubcommand, Flags, ReleaseCommand, WorkspaceCommand, flags_from_vec};
+use std::path::PathBuf;
 
 fn run_local<F: std::future::Future>(future: F) -> F::Output {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -26,41 +25,36 @@ fn run_local<F: std::future::Future>(future: F) -> F::Output {
 }
 
 fn run_subcommand(flags: Flags) -> Result<(), Error> {
-    match flags.subcommand.clone() {
-        BerlinSubcommand::Review(action) => tools::review::run(action, flags.pipeline_files),
-        BerlinSubcommand::State(action) => tools::state::run(action, flags.pipeline_files),
+    let files = flags.pipeline_files;
+    match flags.subcommand {
+        BerlinSubcommand::Review(action) => tools::review::run(action, files),
+        BerlinSubcommand::State(action) => tools::state::run(action, files),
         BerlinSubcommand::RenderDiagram(options) => tools::diagram::run(options),
-        BerlinSubcommand::Announcement(action) => {
-            tools::announcement::run(action, flags.pipeline_files)
+        BerlinSubcommand::Announcement(action) => tools::announcement::run(action, files),
+        BerlinSubcommand::Release(command) => run_release(command, files),
+        BerlinSubcommand::Workspace(command) => run_workspace(command, files),
+    }
+}
+
+fn run_release(command: ReleaseCommand, files: Vec<PathBuf>) -> Result<(), Error> {
+    match command {
+        ReleaseCommand::Prepare(release_flags) => tools::release::prepare(release_flags, files),
+        ReleaseCommand::Plan(id) => tools::release::plan(&id, files),
+        ReleaseCommand::Diff(diff_flags) => tools::release::diff(diff_flags, files),
+        ReleaseCommand::Drafts(draft_flags) => tools::drafts::prepare(draft_flags, files),
+        ReleaseCommand::Publish(publish_flags) => tools::release::publish(publish_flags, files),
+        ReleaseCommand::Inspect(publication_flags) => {
+            tools::release::inspect(publication_flags, files)
         }
-        BerlinSubcommand::Release(release_flags) => {
-            tools::release::prepare(release_flags, flags.pipeline_files)
-        }
-        BerlinSubcommand::ReleasePlan(id) => tools::release::plan(&id, flags.pipeline_files),
-        BerlinSubcommand::ReleaseDiff(diff_flags) => {
-            tools::release::diff(diff_flags, flags.pipeline_files)
-        }
-        BerlinSubcommand::ReleaseDrafts(draft_flags) => {
-            tools::drafts::prepare(draft_flags, flags.pipeline_files)
-        }
-        BerlinSubcommand::Publish(publish_flags) => {
-            tools::release::publish(publish_flags, flags.pipeline_files)
-        }
-        BerlinSubcommand::Publication(publication_flags) => {
-            tools::release::inspect(publication_flags, flags.pipeline_files)
-        }
-        BerlinSubcommand::Plan(plan_flags) => {
-            pipeline::print_current_plan(plan_flags, flags.pipeline_files)
-        }
-        BerlinSubcommand::Check(check_flags) => {
-            tools::check::check(check_flags, flags.pipeline_files)
-        }
-        BerlinSubcommand::Build(build_flags) => {
-            tools::build::build(build_flags, flags.pipeline_files)
-        }
-        BerlinSubcommand::Serve(serve_flags) => {
-            run_local(tools::serve::serve(serve_flags, flags.pipeline_files))
-        }
+    }
+}
+
+fn run_workspace(command: WorkspaceCommand, files: Vec<PathBuf>) -> Result<(), Error> {
+    match command {
+        WorkspaceCommand::Plan(plan_flags) => pipeline::print_current_plan(plan_flags, files),
+        WorkspaceCommand::Check(check_flags) => tools::check::check(check_flags, files),
+        WorkspaceCommand::Build(build_flags) => tools::build::build(build_flags, files),
+        WorkspaceCommand::Serve(serve_flags) => run_local(tools::serve::serve(serve_flags, files)),
     }
 }
 

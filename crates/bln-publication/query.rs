@@ -50,13 +50,35 @@ fn unique<T: Ord + Clone>(values: &[T]) -> Result<()> {
     }
     Ok(())
 }
+fn normalized_topics(values: &[String]) -> Result<Vec<String>> {
+    let mut keys = values
+        .iter()
+        .map(|value| topic_key(value))
+        .collect::<Result<Vec<_>>>()?;
+    unique(&keys)?;
+    keys.sort();
+    Ok(keys)
+}
+
 impl ResourceQuery {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn normalized(&self, catalog: &PublicationCatalog) -> Result<Self> {
         crate::canonical::encoded_size(self, catalog.limits().property_bytes)?;
-        let limits = &catalog.options().resource_limits;
+        self.validate_source_limits(catalog)?;
+        self.validate_term_count(catalog.options().resource_limits.query_terms)?;
+        self.validate_filters()?;
+        self.validate_unique_terms(catalog.options().resource_limits.id_bytes)?;
+        let mut query = self.clone();
+        query.normalize_terms()?;
+        query.normalize_author()?;
+        query.validate_namespace(catalog)?;
+        query.validate_encoded_limits(catalog.limits())?;
+        Ok(query)
+    }
+
+    fn validate_source_limits(&self, catalog: &PublicationCatalog) -> Result<()> {
         if self.limit == Some(0)
             || self
                 .limit
@@ -73,6 +95,10 @@ impl ResourceQuery {
         {
             return Err(budget("curated identity count exceeds query_sources"));
         }
+        Ok(())
+    }
+
+    fn validate_term_count(&self, limit: usize) -> Result<()> {
         let count = [
             self.origins_any.as_ref().map_or(0, Vec::len),
             self.kinds_any.as_ref().map_or(0, Vec::len),
@@ -86,9 +112,13 @@ impl ResourceQuery {
             sum.checked_add(n)
                 .ok_or_else(|| budget("query term count overflow"))
         })?;
-        if count > limits.query_terms {
+        if count > limit {
             return Err(budget("query term count exceeded"));
         }
+        Ok(())
+    }
+
+    fn validate_filters(&self) -> Result<()> {
         if self.topics_any.as_ref().is_some_and(Vec::is_empty)
             || self.origins_any.as_ref().is_some_and(Vec::is_empty)
             || self.kinds_any.as_ref().is_some_and(Vec::is_empty)
@@ -106,8 +136,12 @@ impl ResourceQuery {
                 return Err(invalid("query date range is reversed"));
             }
         }
+        Ok(())
+    }
+
+    fn validate_unique_terms(&self, id_bytes: usize) -> Result<()> {
         if let Some(ids) = &self.ids {
-            if ids.iter().any(|id| id.leaf().len() > limits.id_bytes) {
+            if ids.iter().any(|id| id.leaf().len() > id_bytes) {
                 return Err(budget("query resource identity byte limit exceeded"));
             }
             unique(ids)?;
@@ -119,31 +153,29 @@ impl ResourceQuery {
             unique(origins)?;
         }
         unique(&self.capabilities_all)?;
-        let mut query = self.clone();
-        let normalize = |values: &[String]| -> Result<Vec<String>> {
-            let mut keys = values
-                .iter()
-                .map(|v| topic_key(v))
-                .collect::<Result<Vec<_>>>()?;
-            unique(&keys)?;
-            keys.sort();
-            Ok(keys)
-        };
-        query.topics_all = normalize(&query.topics_all)?;
-        query.topics_none = normalize(&query.topics_none)?;
-        query.topics_any = query
+        Ok(())
+    }
+
+    fn normalize_terms(&mut self) -> Result<()> {
+        self.topics_all = normalized_topics(&self.topics_all)?;
+        self.topics_none = normalized_topics(&self.topics_none)?;
+        self.topics_any = self
             .topics_any
-            .as_ref()
-            .map(|values| normalize(values))
+            .as_deref()
+            .map(normalized_topics)
             .transpose()?;
-        if let Some(kinds) = &mut query.kinds_any {
+        if let Some(kinds) = &mut self.kinds_any {
             kinds.sort();
         }
-        if let Some(origins) = &mut query.origins_any {
+        if let Some(origins) = &mut self.origins_any {
             origins.sort();
         }
-        query.capabilities_all.sort();
-        if let Some(author) = &mut query.author_text {
+        self.capabilities_all.sort();
+        Ok(())
+    }
+
+    fn normalize_author(&mut self) -> Result<()> {
+        if let Some(author) = &mut self.author_text {
             if author.trim().is_empty()
                 || author.len() > 256
                 || author.chars().any(char::is_control)
@@ -157,13 +189,12 @@ impl ResourceQuery {
                 return Err(invalid("normalized author search string is too long"));
             }
         }
-        if let Some(namespace) = &query.source_namespace {
-            if namespace.is_empty()
-                || namespace.len() > 128
-                || !namespace
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
+        Ok(())
+    }
+
+    fn validate_namespace(&self, catalog: &PublicationCatalog) -> Result<()> {
+        if let Some(namespace) = &self.source_namespace {
+            if !crate::resources::valid_source_namespace(namespace) {
                 return Err(invalid("source_namespace must be a declared source name"));
             }
             if !catalog
@@ -174,23 +205,27 @@ impl ResourceQuery {
                 return Err(invalid("unknown source namespace"));
             }
         }
-        let encoded = crate::canonical_bytes(&query)?;
-        if encoded.len() > catalog.limits().property_bytes {
+        Ok(())
+    }
+
+    fn validate_encoded_limits(&self, limits: &crate::PublicationLimits) -> Result<()> {
+        let encoded = crate::canonical_bytes(self)?;
+        if encoded.len() > limits.property_bytes {
             return Err(budget("query property byte limit exceeded"));
         }
-        for text in query
+        for text in self
             .topics_all
             .iter()
-            .chain(query.topics_any.iter().flatten())
-            .chain(query.topics_none.iter())
-            .chain(query.author_text.iter())
-            .chain(query.source_namespace.iter())
+            .chain(self.topics_any.iter().flatten())
+            .chain(self.topics_none.iter())
+            .chain(self.author_text.iter())
+            .chain(self.source_namespace.iter())
         {
-            if text.len() > catalog.limits().string_bytes {
+            if text.len() > limits.string_bytes {
                 return Err(budget("query string byte limit exceeded"));
             }
         }
-        Ok(query)
+        Ok(())
     }
 }
 
@@ -277,150 +312,120 @@ fn consider<'a>(seed: &mut Seed<'a>, size: &mut usize, sets: Vec<&'a BTreeSet<Re
     }
 }
 
+impl ResourceQuery {
+    fn matches_entry(&self, entry: &ResourceEntry, catalog: &PublicationCatalog) -> bool {
+        self.matches_kind_and_origin(entry)
+            && self.matches_topics(entry, catalog)
+            && self.matches_metadata(entry)
+            && self.matches_dates(entry)
+    }
+
+    fn matches_kind_and_origin(&self, entry: &ResourceEntry) -> bool {
+        let descriptor = entry.descriptor();
+        self.origins_any
+            .as_ref()
+            .is_none_or(|origins| origins.contains(&descriptor.origin))
+            && self
+                .kinds_any
+                .as_ref()
+                .is_none_or(|kinds| kinds.contains(&descriptor.kind))
+    }
+
+    fn matches_topics(&self, entry: &ResourceEntry, catalog: &PublicationCatalog) -> bool {
+        let topic = |key: &String| {
+            catalog
+                .topic_index(key)
+                .is_some_and(|set| set.contains(&entry.descriptor().id))
+        };
+        self.topics_all.iter().all(topic)
+            && self
+                .topics_any
+                .as_ref()
+                .is_none_or(|tags| tags.iter().any(topic))
+            && !self.topics_none.iter().any(topic)
+    }
+
+    fn matches_metadata(&self, entry: &ResourceEntry) -> bool {
+        let descriptor = entry.descriptor();
+        self.capabilities_all
+            .iter()
+            .all(|cap| descriptor.capabilities.contains(cap))
+            && self
+                .source_namespace
+                .as_ref()
+                .is_none_or(|name| name == &entry.source().namespace)
+            && self.author_text.as_ref().is_none_or(|text| {
+                descriptor
+                    .authors
+                    .iter()
+                    .any(|author| author.to_lowercase().contains(text))
+            })
+    }
+
+    fn matches_dates(&self, entry: &ResourceEntry) -> bool {
+        let descriptor = entry.descriptor();
+        date_in_range(
+            descriptor.published.as_ref(),
+            self.published_from.as_ref(),
+            self.published_to.as_ref(),
+        ) && date_in_range(
+            descriptor.added.as_ref(),
+            self.added_from.as_ref(),
+            self.added_to.as_ref(),
+        )
+    }
+}
+
+fn date_in_range(
+    date: Option<&PublicationDate>,
+    from: Option<&PublicationDate>,
+    to: Option<&PublicationDate>,
+) -> bool {
+    (from.is_none() && to.is_none())
+        || date.is_some_and(|date| {
+            from.is_none_or(|from| date >= from) && to.is_none_or(|to| date <= to)
+        })
+}
+
+impl ResourceOrder {
+    fn arrange(self, entries: &mut [&ResourceEntry]) {
+        if self != Self::Curated {
+            entries.sort_by(|left, right| self.compare(left, right));
+        }
+    }
+
+    fn compare(self, left: &ResourceEntry, right: &ResourceEntry) -> std::cmp::Ordering {
+        let left = left.descriptor();
+        let right = right.descriptor();
+        let order = match self {
+            Self::PublishedDesc => compare_dates(&left.published, &right.published),
+            Self::AddedDesc => compare_dates(&left.added, &right.added),
+            Self::TitleAsc => left.title.cmp(&right.title),
+            Self::Curated | Self::IdAsc => std::cmp::Ordering::Equal,
+        };
+        order.then_with(|| left.id.cmp(&right.id))
+    }
+}
+
+fn compare_dates(
+    left: &Option<PublicationDate>,
+    right: &Option<PublicationDate>,
+) -> std::cmp::Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => right.cmp(left),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
 impl PublicationCatalog {
     pub fn select(&self, query: &ResourceQuery) -> Result<ResourceSelection> {
         let query = query.normalized(self)?;
-        // Estimate cardinality using index lengths, not scans. Materialize only
-        // the smallest indexed seed; remaining predicates check existing sets.
-        let mut size = self.len();
-        let mut seed = Seed::All;
-        if let Some(ids) = &query.ids {
-            for id in ids {
-                self.get(id)?;
-            }
-            seed = Seed::Ids(ids);
-        } else {
-            if let Some(kinds) = &query.kinds_any {
-                consider(
-                    &mut seed,
-                    &mut size,
-                    kinds
-                        .iter()
-                        .filter_map(|kind| self.kind_index(kind))
-                        .collect(),
-                );
-            }
-            if let Some(origins) = &query.origins_any {
-                consider(
-                    &mut seed,
-                    &mut size,
-                    origins
-                        .iter()
-                        .filter_map(|origin| self.origin_index(*origin))
-                        .collect(),
-                );
-            }
-            for tag in &query.topics_all {
-                consider(
-                    &mut seed,
-                    &mut size,
-                    self.topic_index(tag).into_iter().collect(),
-                );
-            }
-            if let Some(tags) = &query.topics_any {
-                consider(
-                    &mut seed,
-                    &mut size,
-                    tags.iter()
-                        .filter_map(|tag| self.topic_index(tag))
-                        .collect(),
-                );
-            }
-        }
-        let candidate_ids: Vec<&ResourceId> = match seed {
-            Seed::All => self
-                .resources()
-                .map(|entry| &entry.descriptor().id)
-                .collect(),
-            Seed::Ids(ids) => ids.iter().collect(),
-            Seed::Sets(sets) => sets
-                .into_iter()
-                .flatten()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-        };
-        let mut entries = Vec::new();
-        let mut examined = 0usize;
-        for id in candidate_ids {
-            examined += 1;
-            let entry = self.get(id)?;
-            let descriptor = entry.descriptor();
-            let topic = |key: &String| self.topic_index(key).is_some_and(|set| set.contains(id));
-            let dates = |date: Option<&PublicationDate>,
-                         from: Option<&PublicationDate>,
-                         to: Option<&PublicationDate>| {
-                (from.is_none() && to.is_none())
-                    || date
-                        .is_some_and(|d| from.is_none_or(|f| d >= f) && to.is_none_or(|t| d <= t))
-            };
-            if query
-                .origins_any
-                .as_ref()
-                .is_none_or(|origins| origins.contains(&descriptor.origin))
-                && query
-                    .kinds_any
-                    .as_ref()
-                    .is_none_or(|kinds| kinds.contains(&descriptor.kind))
-                && query.topics_all.iter().all(topic)
-                && query
-                    .topics_any
-                    .as_ref()
-                    .is_none_or(|tags| tags.iter().any(topic))
-                && !query.topics_none.iter().any(topic)
-                && query
-                    .capabilities_all
-                    .iter()
-                    .all(|cap| descriptor.capabilities.contains(cap))
-                && query
-                    .source_namespace
-                    .as_ref()
-                    .is_none_or(|name| name == &entry.source().namespace)
-                && query.author_text.as_ref().is_none_or(|text| {
-                    descriptor
-                        .authors
-                        .iter()
-                        .any(|author| author.to_lowercase().contains(text))
-                })
-                && dates(
-                    descriptor.published.as_ref(),
-                    query.published_from.as_ref(),
-                    query.published_to.as_ref(),
-                )
-                && dates(
-                    descriptor.added.as_ref(),
-                    query.added_from.as_ref(),
-                    query.added_to.as_ref(),
-                )
-            {
-                entries.push(entry);
-                if query.limit.is_none() && entries.len() > self.limits().query_sources {
-                    return Err(budget(
-                        "query selection exceeds query_sources; supply an explicit limit",
-                    ));
-                }
-            }
-        }
-        if query.order != ResourceOrder::Curated {
-            entries.sort_by(|a, b| {
-                let a = a.descriptor();
-                let b = b.descriptor();
-                let dates = |a: &Option<PublicationDate>, b: &Option<PublicationDate>| match (a, b)
-                {
-                    (Some(a), Some(b)) => b.cmp(a),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                };
-                let order = match query.order {
-                    ResourceOrder::PublishedDesc => dates(&a.published, &b.published),
-                    ResourceOrder::AddedDesc => dates(&a.added, &b.added),
-                    ResourceOrder::TitleAsc => a.title.cmp(&b.title),
-                    _ => std::cmp::Ordering::Equal,
-                };
-                order.then_with(|| a.id.cmp(&b.id))
-            });
-        }
+        let candidates = self.candidate_ids(&query)?;
+        let examined = candidates.len();
+        let mut entries = self.matching_entries(candidates, &query)?;
+        query.order.arrange(&mut entries);
         if let Some(limit) = query.limit {
             entries.truncate(limit);
         }
@@ -448,5 +453,93 @@ impl PublicationCatalog {
             selection_digest,
             examined,
         })
+    }
+
+    fn candidate_ids<'a>(&'a self, query: &'a ResourceQuery) -> Result<Vec<&'a ResourceId>> {
+        let seed = if let Some(ids) = &query.ids {
+            for id in ids {
+                self.get(id)?;
+            }
+            Seed::Ids(ids)
+        } else {
+            self.indexed_seed(query)
+        };
+        Ok(match seed {
+            Seed::All => self
+                .resources()
+                .map(|entry| &entry.descriptor().id)
+                .collect(),
+            Seed::Ids(ids) => ids.iter().collect(),
+            Seed::Sets(sets) => sets
+                .into_iter()
+                .flatten()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        })
+    }
+
+    fn indexed_seed(&self, query: &ResourceQuery) -> Seed<'_> {
+        // Estimate cardinality using index lengths, not scans. Materialize only
+        // the smallest indexed seed; remaining predicates check existing sets.
+        let mut size = self.len();
+        let mut seed = Seed::All;
+        if let Some(kinds) = &query.kinds_any {
+            consider(
+                &mut seed,
+                &mut size,
+                kinds
+                    .iter()
+                    .filter_map(|kind| self.kind_index(kind))
+                    .collect(),
+            );
+        }
+        if let Some(origins) = &query.origins_any {
+            consider(
+                &mut seed,
+                &mut size,
+                origins
+                    .iter()
+                    .filter_map(|origin| self.origin_index(*origin))
+                    .collect(),
+            );
+        }
+        for tag in &query.topics_all {
+            consider(
+                &mut seed,
+                &mut size,
+                self.topic_index(tag).into_iter().collect(),
+            );
+        }
+        if let Some(tags) = &query.topics_any {
+            consider(
+                &mut seed,
+                &mut size,
+                tags.iter()
+                    .filter_map(|tag| self.topic_index(tag))
+                    .collect(),
+            );
+        }
+        seed
+    }
+
+    fn matching_entries<'a>(
+        &'a self,
+        candidates: Vec<&ResourceId>,
+        query: &ResourceQuery,
+    ) -> Result<Vec<&'a ResourceEntry>> {
+        let mut entries = Vec::new();
+        for id in candidates {
+            let entry = self.get(id)?;
+            if query.matches_entry(entry, self) {
+                entries.push(entry);
+                if query.limit.is_none() && entries.len() > self.limits().query_sources {
+                    return Err(budget(
+                        "query selection exceeds query_sources; supply an explicit limit",
+                    ));
+                }
+            }
+        }
+        Ok(entries)
     }
 }

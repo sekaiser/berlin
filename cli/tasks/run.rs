@@ -33,6 +33,24 @@ struct PreparedPipeline {
     plan: PipelinePlan,
 }
 
+fn validate_tex_permission(plan: &PipelinePlan, options: ExecutionOptions) -> Result<(), Error> {
+    if !options.dry_run
+        && !options.allow_tex
+        && plan.nodes().iter().any(|node| {
+            matches!(
+                node.operation,
+                berlin_core::Operation::CompilePapers { .. }
+                    | berlin_core::Operation::CompileDiagrams { .. }
+            )
+        })
+    {
+        anyhow::bail!(
+            "this pipeline compiles LaTeX; use --allow-tex only for trusted sources and toolchains (TeX is not sandboxed)"
+        );
+    }
+    Ok(())
+}
+
 impl<'a> PipelineRun<'a> {
     pub(super) fn new(project: &'a Project, pipeline: &'a str, options: ExecutionOptions) -> Self {
         Self {
@@ -150,20 +168,7 @@ impl<'a> PipelineRun<'a> {
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         plan.validate()?;
         self.consumed_inputs = inputs;
-        if !self.options.dry_run
-            && !self.options.allow_tex
-            && plan.nodes().iter().any(|node| {
-                matches!(
-                    node.operation,
-                    berlin_core::Operation::CompilePapers { .. }
-                        | berlin_core::Operation::CompileDiagrams { .. }
-                )
-            })
-        {
-            anyhow::bail!(
-                "this pipeline compiles LaTeX; use --allow-tex only for trusted sources and toolchains (TeX is not sandboxed)"
-            );
-        }
+        validate_tex_permission(&plan, self.options)?;
         if self.options.production {
             super::production::validate_plan(&plan)?;
         }
@@ -209,55 +214,74 @@ impl<'a> PipelineRun<'a> {
             .iter()
             .any(|node| matches!(node.operation, berlin_core::Operation::Compose { .. }));
         for node in prepared.plan.topological_order()? {
-            let artifact = NodeExecutor {
-                consumed_inputs: &mut self.consumed_inputs,
-                project: &prepared.project,
-                artifacts: &self.artifacts,
-                program: &prepared.program,
-                options: self.options,
-                output_root: &self.output_root,
-                diagnostics: &mut self.diagnostics,
-            }
-            .execute(node)?;
-            if composed
-                && matches!(&artifact,Some(RuntimeArtifact::MarkdownSources(sources)|RuntimeArtifact::DataSources(sources)) if sources.is_empty())
-            {
-                anyhow::bail!(
-                    "publication source node '{}' matched no files; prepare generated Org/paper inputs before checking or rendering the publication",
-                    node.id
-                );
-            }
-            self.accept_output(node, artifact)?;
+            self.execute_node(prepared, node, composed)?;
         }
         if self.options.production && !self.options.dry_run {
             super::production::prepare(&prepared.plan, &self.output_root, &self.artifacts)?;
         }
         if !self.options.dry_run {
-            for node in prepared.plan.nodes() {
-                let text = match node.operation {
-                    berlin_core::Operation::RenderHtml { .. } => false,
-                    berlin_core::Operation::RenderText { .. } => true,
-                    _ => continue,
-                };
-                let composed =
-                    super::executor::runtime_input(node, &self.artifacts, 0, |artifact| {
-                        match artifact {
-                            RuntimeArtifact::Composed(composed) => Some(composed),
-                            _ => None,
-                        }
-                    })?;
-                let output = self.output_root.join(
-                    node.output_path
-                        .as_ref()
-                        .context("publication output has no path")?,
-                );
-                super::composed::finalize_manifest(
-                    &output,
-                    text,
-                    self.options.production,
-                    composed.catalog().limits(),
+            self.finalize_manifests(&prepared.plan)?;
+        }
+        Ok(())
+    }
+
+    fn execute_node(
+        &mut self,
+        prepared: &PreparedPipeline,
+        node: &PipelineNode,
+        composed: bool,
+    ) -> Result<(), Error> {
+        let artifact = NodeExecutor {
+            consumed_inputs: &mut self.consumed_inputs,
+            project: &prepared.project,
+            artifacts: &self.artifacts,
+            program: &prepared.program,
+            options: self.options,
+            output_root: &self.output_root,
+            diagnostics: &mut self.diagnostics,
+        }
+        .execute(node)?;
+        if composed
+            && artifact
+                .as_ref()
+                .is_some_and(RuntimeArtifact::has_empty_publication_input)
+        {
+            anyhow::bail!(
+                "publication source node '{}' matched no files; prepare generated Org/paper inputs before checking or rendering the publication",
+                node.id
+            );
+        }
+        self.accept_output(node, artifact)
+    }
+
+    fn finalize_manifests(&self, plan: &PipelinePlan) -> Result<(), Error> {
+        for node in plan.nodes() {
+            let text = match node.operation {
+                berlin_core::Operation::RenderHtml { .. } => false,
+                berlin_core::Operation::RenderText { .. } => true,
+                _ => continue,
+            };
+            let composed =
+                super::executor::runtime_input(
+                    node,
+                    &self.artifacts,
+                    0,
+                    |artifact| match artifact {
+                        RuntimeArtifact::Composed(composed) => Some(composed),
+                        _ => None,
+                    },
                 )?;
-            }
+            let output = self.output_root.join(
+                node.output_path
+                    .as_ref()
+                    .context("publication output has no path")?,
+            );
+            super::composed::finalize_manifest(
+                &output,
+                text,
+                self.options.production,
+                composed.catalog().limits(),
+            )?;
         }
         Ok(())
     }

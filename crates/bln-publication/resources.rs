@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    net::IpAddr,
+    net::{Ipv4Addr, Ipv6Addr},
     str::FromStr,
     sync::Arc,
 };
@@ -228,13 +228,6 @@ impl ResourceLimits {
 /// Validate without DNS or network I/O. Return the parsed URL only for comparison;
 /// the authored string remains the navigation target, including query/fragment.
 pub fn validate_resource_url(value: &str, maximum_bytes: usize) -> Result<Url> {
-    let bad = || {
-        Diagnostic::new(
-            Code::UnsafeUrl,
-            Stage::Resolution,
-            "resource URL must be an absolute public HTTP(S) address without credentials or unsafe bytes",
-        )
-    };
     if value.len() > maximum_bytes {
         return Err(limit("resource URL byte limit exceeded"));
     }
@@ -242,9 +235,22 @@ pub fn validate_resource_url(value: &str, maximum_bytes: usize) -> Result<Url> {
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '<' | '>' | '"'))
     {
-        return Err(bad());
+        return Err(unsafe_resource_url());
     }
-    let url = Url::parse(value).map_err(|_| bad())?;
+    let url = Url::parse(value).map_err(|_| unsafe_resource_url())?;
+    check_resource_address(value, &url)?;
+    Ok(url)
+}
+
+fn unsafe_resource_url() -> Diagnostic {
+    Diagnostic::new(
+        Code::UnsafeUrl,
+        Stage::Resolution,
+        "resource URL must be an absolute public HTTP(S) address without credentials or unsafe bytes",
+    )
+}
+
+fn check_resource_address(value: &str, url: &Url) -> Result<()> {
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
@@ -253,51 +259,56 @@ pub fn validate_resource_url(value: &str, maximum_bytes: usize) -> Result<Url> {
             .and_then(|(_, s)| s.split(['/', '?', '#']).next())
             .is_some_and(|s| s.contains('@'))
     {
-        return Err(bad());
+        return Err(unsafe_resource_url());
     }
-    fn public(ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(ip) => {
-                !(ip.is_private()
-                    || ip.is_loopback()
-                    || ip.is_link_local()
-                    || ip.is_unspecified()
-                    || ip.is_broadcast()
-                    || ip.is_multicast()
-                    || ip.octets()[0] == 0
-                    || ip.octets()[0] >= 240
-                    || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])))
-            }
-            IpAddr::V6(ip) => {
-                if let Some(v4) = ip.to_ipv4_mapped() {
-                    public(IpAddr::V4(v4))
-                } else {
-                    !(ip.is_loopback()
-                        || ip.is_unspecified()
-                        || ip.is_unique_local()
-                        || ip.is_unicast_link_local()
-                        || ip.is_multicast())
-                }
-            }
-        }
+    let host = url.host().ok_or_else(unsafe_resource_url)?;
+    if public_host(host) {
+        Ok(())
+    } else {
+        Err(unsafe_resource_url())
     }
-    match url.host().ok_or_else(bad)? {
-        Host::Ipv4(ip) if !public(IpAddr::V4(ip)) => return Err(bad()),
-        Host::Ipv6(ip) if !public(IpAddr::V6(ip)) => return Err(bad()),
-        Host::Domain(name) => {
-            let name = name.trim_end_matches('.').to_ascii_lowercase();
-            if !name.contains('.')
-                || name == "localhost"
-                || name.ends_with(".localhost")
-                || name.ends_with(".local")
-                || name.ends_with(".internal")
-            {
-                return Err(bad());
-            }
-        }
-        _ => {}
+}
+
+fn public_host(host: Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => public_ipv4(ip),
+        Host::Ipv6(ip) => public_ipv6(ip),
+        Host::Domain(name) => public_domain(name),
     }
-    Ok(url)
+}
+
+fn public_ipv4(ip: Ipv4Addr) -> bool {
+    !reserved_ipv4_prefix(ip)
+        && !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+}
+
+fn reserved_ipv4_prefix(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    first == 0 || first >= 240 || (first == 100 && (64..=127).contains(&second))
+}
+
+fn public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return public_ipv4(v4);
+    }
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || ip.is_multicast())
+}
+
+fn public_domain(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name.contains('.')
+        && ![".localhost", ".local", ".internal"]
+            .into_iter()
+            .any(|suffix| name.ends_with(suffix))
 }
 
 pub fn topic_key(value: &str) -> Result<String> {
@@ -372,6 +383,21 @@ impl ExternalResource {
     ) -> Result<Self> {
         limits.validate()?;
         publication.validate()?;
+        self.validate_descriptor(limits)?;
+        let mut budget = DescriptorBudget {
+            limits,
+            publication,
+            bytes: 0,
+        };
+        self.charge_metadata(&mut budget)?;
+        self.normalize_topics(&mut budget)?;
+        if let Some(preview) = &self.preview {
+            preview.validate_and_charge(&mut budget)?;
+        }
+        Ok(self)
+    }
+
+    fn validate_descriptor(&self, limits: &ResourceLimits) -> Result<()> {
         if self.schema_version != RESOURCE_SCHEMA_VERSION {
             return Err(Diagnostic::new(
                 Code::UnknownVersion,
@@ -392,24 +418,12 @@ impl ExternalResource {
         {
             return Err(limit("resource topic or author count exceeded"));
         }
-        let mut charged = 0usize;
-        let mut charge = |text: &str| -> Result<()> {
-            if text.len() > publication.string_bytes {
-                return Err(limit("resource string byte limit exceeded"));
-            }
-            charged = charged
-                .checked_add(text.len())
-                .ok_or_else(|| limit("resource size overflow"))?;
-            if charged > limits.descriptor_bytes {
-                return Err(limit("resource descriptor byte limit exceeded"));
-            }
-            Ok(())
-        };
-        for text in [&self.id, &self.url, &self.title] {
-            charge(text)?;
-        }
-        charge(self.kind.as_str())?;
-        for text in [
+        Ok(())
+    }
+
+    fn charge_metadata(&self, budget: &mut DescriptorBudget<'_>) -> Result<()> {
+        let fields = [self.id.as_str(), &self.url, &self.title, self.kind.as_str()];
+        let optional = [
             &self.description,
             &self.publisher,
             &self.language,
@@ -418,35 +432,31 @@ impl ExternalResource {
             &self.metadata_note,
         ]
         .into_iter()
-        .flatten()
-        {
-            charge(text)?;
+        .flatten();
+        for text in fields.into_iter().chain(optional.map(String::as_str)) {
+            budget.charge(text)?;
         }
         for author in &self.authors {
             if author.trim().is_empty() {
                 return Err(invalid("resource author must not be empty"));
             }
-            charge(author)?;
+            budget.charge(author)?;
         }
+        Ok(())
+    }
+
+    fn normalize_topics(&mut self, budget: &mut DescriptorBudget<'_>) -> Result<()> {
         let mut topics = BTreeMap::<String, String>::new();
         // Stable spelling selection if several display spellings share one key.
         self.topics.sort();
         for topic in &self.topics {
-            charge(topic)?;
+            budget.charge(topic)?;
             topics
                 .entry(topic_key(topic)?)
                 .or_insert_with(|| topic.trim().into());
         }
         self.topics = topics.into_values().collect();
-        if let Some(preview) = &self.preview {
-            validate_resource_url(&preview.url, limits.url_bytes)?;
-            if preview.alt.trim().is_empty() {
-                return Err(invalid("preview requires meaningful alternative text"));
-            }
-            charge(&preview.url)?;
-            charge(&preview.alt)?;
-        }
-        Ok(self)
+        Ok(())
     }
     pub fn resource_id(&self) -> Result<ResourceId> {
         ResourceId::external(&self.id)
@@ -463,6 +473,39 @@ impl ExternalResource {
             set.insert(ResourceCapability::HasDate);
         }
         set
+    }
+}
+
+struct DescriptorBudget<'a> {
+    limits: &'a ResourceLimits,
+    publication: &'a PublicationLimits,
+    bytes: usize,
+}
+
+impl DescriptorBudget<'_> {
+    fn charge(&mut self, text: &str) -> Result<()> {
+        if text.len() > self.publication.string_bytes {
+            return Err(limit("resource string byte limit exceeded"));
+        }
+        self.bytes = self
+            .bytes
+            .checked_add(text.len())
+            .ok_or_else(|| limit("resource size overflow"))?;
+        if self.bytes > self.limits.descriptor_bytes {
+            return Err(limit("resource descriptor byte limit exceeded"));
+        }
+        Ok(())
+    }
+}
+
+impl ResourcePreview {
+    fn validate_and_charge(&self, budget: &mut DescriptorBudget<'_>) -> Result<()> {
+        validate_resource_url(&self.url, budget.limits.url_bytes)?;
+        if self.alt.trim().is_empty() {
+            return Err(invalid("preview requires meaningful alternative text"));
+        }
+        budget.charge(&self.url)?;
+        budget.charge(&self.alt)
     }
 }
 
@@ -494,44 +537,51 @@ impl ResourceSource {
 }
 impl ResourceInputEvidence {
     pub fn validate(&self) -> Result<()> {
-        ResourceSource {
-            namespace: self.namespace.clone(),
-            logical_name: self.logical_name.clone(),
-            sha256: self.sha256.clone(),
-            record: 1,
-        }
-        .validate()
+        validate_source_identity(&self.namespace, &self.logical_name, &self.sha256)
     }
 }
 impl ResourceSource {
     pub fn validate(&self) -> Result<()> {
-        if self.namespace.is_empty()
-            || self.namespace.len() > 128
-            || !self
-                .namespace
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-            || self.logical_name.is_empty()
-            || self.logical_name.len() > 1024
-            || self.logical_name.starts_with('/')
-            || self.logical_name.contains('\\')
-            || self
-                .logical_name
-                .split('/')
-                .any(|s| matches!(s, ".." | "." | ""))
-            || self.logical_name.chars().any(char::is_control)
-            || self.logical_name.contains(':')
-            || self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || self.record == 0
-        {
+        validate_source_identity(&self.namespace, &self.logical_name, &self.sha256)?;
+        if self.record == 0 {
             return Err(invalid("invalid logical resource source evidence"));
         }
         Ok(())
     }
+}
+
+fn validate_source_identity(namespace: &str, logical_name: &str, sha256: &str) -> Result<()> {
+    if !valid_source_namespace(namespace)
+        || logical_name.len() > 1024
+        || !valid_logical_path(logical_name)
+        || !valid_sha256(sha256)
+    {
+        return Err(invalid("invalid logical resource source evidence"));
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_source_namespace(namespace: &str) -> bool {
+    !namespace.is_empty()
+        && namespace.len() <= 128
+        && namespace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+pub(crate) fn valid_logical_path(logical_name: &str) -> bool {
+    !logical_name.contains(['\\', ':'])
+        && !logical_name.chars().any(char::is_control)
+        && !logical_name
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+}
+
+pub(crate) fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -601,7 +651,7 @@ pub struct DuplicateResourceTarget {
 pub struct ExternalResourceCollection {
     records: Vec<ExternalRecord>,
     duplicate_targets: Vec<DuplicateResourceTarget>,
-    input_sources: BTreeMap<(String, String), ResourceInputEvidence>,
+    input_sources: InputSnapshots,
 }
 impl ExternalResourceCollection {
     /// Combine already captured batches without copying metadata payloads.
@@ -615,164 +665,32 @@ impl ExternalResourceCollection {
             .iter()
             .try_fold(0usize, |total, batch| total.checked_add(batch.len()))
             .ok_or_else(|| limit("resource count overflow"))?;
-        if count > limits.catalog_items {
-            return Err(limit("external resource count exceeded"));
-        }
-        let mut result = Self::default();
-        let mut ids = BTreeMap::<ResourceId, ResourceSource>::new();
-        let mut targets = BTreeMap::<String, ResourceId>::new();
-        let mut charged = 0usize;
+        check_record_count(count, limits)?;
+        let mut capture = ExternalCapture::new(limits);
         for batch in batches {
-            for input in batch.input_sources.values() {
-                if result.input_sources.len() >= limits.catalog_items
-                    && !result
-                        .input_sources
-                        .contains_key(&(input.namespace.clone(), input.logical_name.clone()))
-                {
-                    return Err(limit("resource source file count exceeded"));
-                }
-                if let Some(old) = result.input_sources.insert(
-                    (input.namespace.clone(), input.logical_name.clone()),
-                    input.clone(),
-                ) && old != *input
-                {
-                    return Err(invalid(
-                        "conflicting snapshots for one logical resource input",
-                    ));
-                }
-            }
-            for record in &batch.records {
-                let id = record.resource.resource_id()?;
-                if let Some(old) = ids.insert(id.clone(), record.source.clone()) {
-                    return Err(Diagnostic::new(
-                        Code::DuplicateResource,
-                        Stage::Resolution,
-                        format!(
-                            "duplicate resource in {} record {} and {} record {}",
-                            old.logical_name,
-                            old.record,
-                            record.source.logical_name,
-                            record.source.record
-                        ),
-                    )
-                    .source(id.as_str(), None));
-                }
-                record.source.validate()?;
-                record
-                    .resource
-                    .as_ref()
-                    .clone()
-                    .normalized(limits, publication)?;
-                charged = charged
-                    .checked_add(
-                        crate::canonical_bytes(&(record.resource.as_ref(), &record.source))?.len(),
-                    )
-                    .ok_or_else(|| limit("resource size overflow"))?;
-                if charged > limits.descriptor_bytes {
-                    return Err(limit("external descriptor collection byte limit exceeded"));
-                }
-                let target =
-                    validate_resource_url(&record.resource.url, limits.url_bytes)?.to_string();
-                if let Some(first) = targets.get(&target) {
-                    result.duplicate_targets.push(DuplicateResourceTarget {
-                        first: first.clone(),
-                        second: id.clone(),
-                    });
-                } else {
-                    targets.insert(target, id);
-                }
-                result.records.push(record.clone());
-            }
+            capture.merge_batch(batch, publication)?;
         }
-        result
-            .records
-            .sort_by(|a, b| a.resource.id.cmp(&b.resource.id));
-        result
-            .duplicate_targets
-            .sort_by(|a, b| (&a.first, &a.second).cmp(&(&b.first, &b.second)));
         // Charge and validate even record-free input snapshots.
-        result.with_input_sources(vec![], limits)
+        capture.finish().with_input_sources(vec![], limits)
     }
+
     pub fn new(
         mut records: Vec<(ExternalResource, ResourceSource)>,
         limits: &ResourceLimits,
         publication: &PublicationLimits,
     ) -> Result<Self> {
         limits.validate()?;
-        if records.len() > limits.catalog_items {
-            return Err(limit("external resource count exceeded"));
-        }
+        check_record_count(records.len(), limits)?;
         records.sort_by(|a, b| {
             (&a.0.id, &a.1.logical_name, a.1.record).cmp(&(&b.0.id, &b.1.logical_name, b.1.record))
         });
-        let mut result = Self::default();
-        let mut ids = BTreeMap::<ResourceId, ResourceSource>::new();
-        let mut targets = BTreeMap::<String, ResourceId>::new();
-        let mut charged = 0usize;
+        let mut capture = ExternalCapture::new(limits);
         for (resource, source) in records {
-            source.validate()?;
-            let key = (source.namespace.clone(), source.logical_name.clone());
-            if let Some(previous) = result.input_sources.insert(key, source.input())
-                && previous.sha256 != source.sha256
-            {
-                return Err(invalid(
-                    "conflicting snapshots for one logical resource input",
-                ));
-            }
-            let resource = resource
-                .normalized(limits, publication)
-                .map_err(|mut error| {
-                    error.detail = format!(
-                        "{} ({} record {})",
-                        error.detail, source.logical_name, source.record
-                    )
-                    .into();
-                    error
-                })?;
-            let id = resource.resource_id()?;
-            if let Some(first) = ids.insert(id.clone(), source.clone()) {
-                return Err(Diagnostic::new(
-                    Code::DuplicateResource,
-                    Stage::Resolution,
-                    format!(
-                        "duplicate resource in {} record {} and {} record {}",
-                        first.logical_name, first.record, source.logical_name, source.record
-                    ),
-                )
-                .source(id.as_str(), None));
-            }
-            // Charge canonical metadata and evidence before retaining/indexing it.
-            let bytes = crate::canonical_bytes(&(&resource, &source))?.len();
-            charged = charged
-                .checked_add(bytes)
-                .ok_or_else(|| limit("resource size overflow"))?;
-            if charged > limits.descriptor_bytes {
-                return Err(limit("external descriptor collection byte limit exceeded"));
-            }
-            let target = validate_resource_url(&resource.url, limits.url_bytes)?.to_string();
-            if let Some(first) = targets.get(&target) {
-                result.duplicate_targets.push(DuplicateResourceTarget {
-                    first: first.clone(),
-                    second: id.clone(),
-                });
-            } else {
-                targets.insert(target, id);
-            }
-            let revision = resource.revision()?;
-            result.records.push(ExternalRecord {
-                resource: Arc::new(resource),
-                source,
-                revision,
-            });
+            capture.add_record(resource, source, publication)?;
         }
-        result
-            .records
-            .sort_by(|a, b| a.resource.id.cmp(&b.resource.id));
-        result
-            .duplicate_targets
-            .sort_by(|a, b| (&a.first, &a.second).cmp(&(&b.first, &b.second)));
-        Ok(result)
+        Ok(capture.finish())
     }
+
     pub fn records(&self) -> &[ExternalRecord] {
         &self.records
     }
@@ -790,27 +708,9 @@ impl ExternalResourceCollection {
         }
         for input in inputs {
             input.validate()?;
-            let key = (input.namespace.clone(), input.logical_name.clone());
-            if let Some(previous) = self.input_sources.insert(key, input.clone())
-                && previous != input
-            {
-                return Err(invalid(
-                    "conflicting snapshots for one logical resource input",
-                ));
-            }
+            insert_input_snapshot(&mut self.input_sources, input)?;
         }
-        if self.input_sources.len() > limits.catalog_items {
-            return Err(limit("resource source file count exceeded"));
-        }
-        let mut bytes = 0usize;
-        for input in self.input_sources.values() {
-            bytes = bytes
-                .checked_add(crate::canonical_bytes(input)?.len())
-                .ok_or_else(|| limit("resource input evidence size overflow"))?;
-            if bytes > limits.descriptor_bytes {
-                return Err(limit("resource input evidence byte limit exceeded"));
-            }
-        }
+        validate_input_budget(&self.input_sources, limits)?;
         Ok(self)
     }
     pub fn input_sources(&self) -> impl Iterator<Item = &ResourceInputEvidence> {
@@ -822,4 +722,186 @@ impl ExternalResourceCollection {
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
+}
+
+fn check_record_count(count: usize, limits: &ResourceLimits) -> Result<()> {
+    if count > limits.catalog_items {
+        return Err(limit("external resource count exceeded"));
+    }
+    Ok(())
+}
+
+type InputSnapshots = BTreeMap<(String, String), ResourceInputEvidence>;
+
+struct ExternalCapture<'a> {
+    limits: &'a ResourceLimits,
+    ids: BTreeMap<ResourceId, ResourceSource>,
+    targets: BTreeMap<String, ResourceId>,
+    charged: usize,
+    collection: ExternalResourceCollection,
+}
+
+impl<'a> ExternalCapture<'a> {
+    fn new(limits: &'a ResourceLimits) -> Self {
+        Self {
+            limits,
+            ids: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            charged: 0,
+            collection: ExternalResourceCollection::default(),
+        }
+    }
+
+    fn add_record(
+        &mut self,
+        resource: ExternalResource,
+        source: ResourceSource,
+        publication: &PublicationLimits,
+    ) -> Result<()> {
+        source.validate()?;
+        insert_input_snapshot(&mut self.collection.input_sources, source.input())?;
+        let resource = resource
+            .normalized(self.limits, publication)
+            .map_err(|mut error| {
+                error.detail = format!(
+                    "{} ({} record {})",
+                    error.detail, source.logical_name, source.record
+                )
+                .into();
+                error
+            })?;
+        let id = resource.resource_id()?;
+        self.reserve_identity(&id, &source)?;
+        self.capture_descriptor(&resource, &source, id)?;
+        let revision = resource.revision()?;
+        self.collection.records.push(ExternalRecord {
+            resource: Arc::new(resource),
+            source,
+            revision,
+        });
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        batch: &ExternalResourceCollection,
+        publication: &PublicationLimits,
+    ) -> Result<()> {
+        for input in batch.input_sources.values() {
+            self.merge_input(input)?;
+        }
+        for record in &batch.records {
+            self.merge_record(record, publication)?;
+        }
+        Ok(())
+    }
+
+    fn merge_input(&mut self, input: &ResourceInputEvidence) -> Result<()> {
+        let inputs = &mut self.collection.input_sources;
+        if inputs.len() >= self.limits.catalog_items
+            && !inputs.contains_key(&(input.namespace.clone(), input.logical_name.clone()))
+        {
+            return Err(limit("resource source file count exceeded"));
+        }
+        insert_input_snapshot(inputs, input.clone())
+    }
+
+    fn merge_record(
+        &mut self,
+        record: &ExternalRecord,
+        publication: &PublicationLimits,
+    ) -> Result<()> {
+        let id = record.resource.resource_id()?;
+        self.reserve_identity(&id, &record.source)?;
+        record.source.validate()?;
+        record
+            .resource
+            .as_ref()
+            .clone()
+            .normalized(self.limits, publication)?;
+        self.capture_descriptor(&record.resource, &record.source, id)?;
+        self.collection.records.push(record.clone());
+        Ok(())
+    }
+
+    fn reserve_identity(&mut self, id: &ResourceId, source: &ResourceSource) -> Result<()> {
+        if let Some(first) = self.ids.insert(id.clone(), source.clone()) {
+            return Err(Diagnostic::new(
+                Code::DuplicateResource,
+                Stage::Resolution,
+                format!(
+                    "duplicate resource in {} record {} and {} record {}",
+                    first.logical_name, first.record, source.logical_name, source.record,
+                ),
+            )
+            .source(id.as_str(), None));
+        }
+        Ok(())
+    }
+
+    fn capture_descriptor(
+        &mut self,
+        resource: &ExternalResource,
+        source: &ResourceSource,
+        id: ResourceId,
+    ) -> Result<()> {
+        let bytes = crate::canonical_bytes(&(resource, source))?.len();
+        self.charged = self
+            .charged
+            .checked_add(bytes)
+            .ok_or_else(|| limit("resource size overflow"))?;
+        if self.charged > self.limits.descriptor_bytes {
+            return Err(limit("external descriptor collection byte limit exceeded"));
+        }
+        let target = validate_resource_url(&resource.url, self.limits.url_bytes)?.to_string();
+        if let Some(first) = self.targets.get(&target) {
+            self.collection
+                .duplicate_targets
+                .push(DuplicateResourceTarget {
+                    first: first.clone(),
+                    second: id,
+                });
+        } else {
+            self.targets.insert(target, id);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> ExternalResourceCollection {
+        self.collection
+            .records
+            .sort_by(|a, b| a.resource.id.cmp(&b.resource.id));
+        self.collection
+            .duplicate_targets
+            .sort_by(|a, b| (&a.first, &a.second).cmp(&(&b.first, &b.second)));
+        self.collection
+    }
+}
+
+fn insert_input_snapshot(inputs: &mut InputSnapshots, input: ResourceInputEvidence) -> Result<()> {
+    let key = (input.namespace.clone(), input.logical_name.clone());
+    if let Some(previous) = inputs.insert(key, input.clone())
+        && previous != input
+    {
+        return Err(invalid(
+            "conflicting snapshots for one logical resource input",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_input_budget(inputs: &InputSnapshots, limits: &ResourceLimits) -> Result<()> {
+    if inputs.len() > limits.catalog_items {
+        return Err(limit("resource source file count exceeded"));
+    }
+    let mut bytes = 0usize;
+    for input in inputs.values() {
+        bytes = bytes
+            .checked_add(crate::canonical_bytes(input)?.len())
+            .ok_or_else(|| limit("resource input evidence size overflow"))?;
+        if bytes > limits.descriptor_bytes {
+            return Err(limit("resource input evidence byte limit exceeded"));
+        }
+    }
+    Ok(())
 }

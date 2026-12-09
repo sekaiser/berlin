@@ -171,38 +171,47 @@ fn watch_paths_for(project: &Project, pipeline: &str) -> Result<Vec<std::path::P
         .load(pipeline)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     for node in plan.nodes() {
-        if let Operation::LoadMarkdown { pattern }
-        | Operation::LoadOrg { pattern }
-        | Operation::LoadLatex { pattern }
-        | Operation::LoadData { pattern }
-        | Operation::LoadAssets { pattern } = &node.operation
-        {
-            let (source_root, relative) = crate::util::fs::source_location(project, pattern)?;
-            let base = crate::tasks::pattern_base(
-                &source_root,
-                relative
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("LaTeX pattern is not UTF-8"))?,
-            );
-            // Watching the parent handles atomic editor saves and new .bib files.
-            let existing = base
-                .ancestors()
-                .find(|path| path.is_dir())
-                .ok_or_else(|| anyhow::anyhow!("LaTeX watch path has no existing parent"))?;
-            paths.push(existing.canonicalize()?);
-            if matches!(node.operation, Operation::LoadLatex { .. }) {
-                paths.extend(crate::tasks::paper::dependency_directories(
-                    project, pattern,
-                ));
-            }
-        }
-        if let Some(config) = node.operation.website_config()
-            && let Some(selected) = &config.theme
-        {
-            paths.push(crate::tasks::theme::theme_root(root, selected)?);
-        }
+        append_node_watch_paths(&mut paths, project, &node.operation)?;
     }
     Ok(paths)
+}
+
+fn append_node_watch_paths(
+    paths: &mut Vec<std::path::PathBuf>,
+    project: &Project,
+    operation: &Operation,
+) -> Result<(), Error> {
+    if let Some(theme) = operation
+        .website_config()
+        .and_then(|config| config.theme.as_ref())
+    {
+        paths.push(crate::tasks::theme::theme_root(project.root(), theme)?);
+    }
+    if let Some(pattern) = operation.source_pattern()
+        && !matches!(operation, Operation::LoadCss { .. })
+    {
+        paths.push(watch_source_directory(project, pattern)?);
+        if matches!(operation, Operation::LoadLatex { .. }) {
+            paths.extend(crate::tasks::paper::dependency_directories(
+                project, pattern,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn watch_source_directory(project: &Project, pattern: &str) -> Result<std::path::PathBuf, Error> {
+    let (source_root, relative) = crate::util::fs::source_location(project, pattern)?;
+    let relative = relative
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("LaTeX pattern is not UTF-8"))?;
+    let base = crate::tasks::pattern_base(&source_root, relative);
+    // The parent also catches atomic editor saves and newly created dependencies.
+    let existing = base
+        .ancestors()
+        .find(|path| path.is_dir())
+        .ok_or_else(|| anyhow::anyhow!("LaTeX watch path has no existing parent"))?;
+    existing.canonicalize().map_err(Into::into)
 }
 
 fn ignored_watch_path(
@@ -227,14 +236,15 @@ fn ignored_watch_path(
         ".berlin" => components
             .next()
             .is_none_or(|part| part.as_os_str() != "generated"),
-        name => {
-            name.starts_with(".berlin-stage-")
-                || name.starts_with(".berlin-backup-")
-                || name.starts_with(".berlin-journal-")
-                || name == ".berlin-transaction.json"
-                || name == ".berlin.lock"
-        }
+        name => is_output_transaction(name),
     }
+}
+
+fn is_output_transaction(name: &str) -> bool {
+    [".berlin-stage-", ".berlin-backup-", ".berlin-journal-"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || [".berlin-transaction.json", ".berlin.lock"].contains(&name)
 }
 
 #[cfg(test)]

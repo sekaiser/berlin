@@ -1,6 +1,6 @@
 //! HTML projection for explicit site intentions. Source documents remain borrowed.
 use super::*;
-use berlin_document::{Block, ContentId, Inline, plain_text};
+use berlin_document::{Block, Document, plain_text};
 
 #[path = "rss.rs"]
 mod rss;
@@ -65,348 +65,14 @@ impl PublicationHtmlRenderer {
         site: &PublicationSite,
         options: &SiteHtmlOptions,
     ) -> Result<HtmlSite> {
-        let mount = mount_url(
-            &site
-                .url
-                .parse()
-                .map_err(|e| failure(Code::UnsafeUrl, format!("destination URL: {e}")))?,
-        )?;
-        let catalog = assembly.catalog();
-        let limits = catalog.limits();
-        for value in options
-            .github
-            .iter()
-            .chain(options.linkedin.iter())
-            .chain(options.twitter.iter())
-        {
-            if value.len() > catalog.options().resource_limits.url_bytes {
-                return Err(failure(
-                    Code::ResourceLimit,
-                    "profile URL byte limit exceeded",
-                ));
-            }
-            let url: url::Url = value
-                .parse()
-                .map_err(|e| failure(Code::UnsafeUrl, format!("profile URL: {e}")))?;
-            validate_public_url(&url)?;
-        }
-        if options
-            .description
-            .as_ref()
-            .is_some_and(|s| s.len() > limits.string_bytes)
-        {
-            return Err(failure(
-                Code::ResourceLimit,
-                "site description byte limit exceeded",
-            ));
-        }
-        let mut local_urls = BTreeMap::new();
-        for (id, route) in assembly.document_routes() {
-            local_urls.insert(
-                id.clone(),
-                mount
-                    .join(route)
-                    .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?
-                    .to_string(),
-            );
-        }
-        let semantic_routes = catalog
-            .resources()
-            .filter(|e| e.descriptor().origin == ResourceOrigin::Local)
-            .filter_map(|e| {
-                local_urls
-                    .get(&e.descriptor().id)
-                    .map(String::as_str)
-                    .or_else(|| e.original_url())
-                    .map(|url| (ContentId(e.descriptor().id.leaf().into()), url.to_owned()))
-            })
-            .collect::<HashMap<_, _>>();
-        let semantic = SemanticRenderer::default().with_document_routes(semantic_routes);
-        let mut backlinks = BTreeMap::<ResourceId, Vec<Backlink>>::new();
-        for (id, route) in assembly.document_routes() {
-            let doc = catalog.get(id)?.handle().try_local_document()?;
-            let mut seen = BTreeSet::new();
-            for reference in doc.references() {
-                let target = ResourceId::local(&reference.link.target.0)?;
-                if target == *id || !seen.insert((target.clone(), reference.passage)) {
-                    continue;
-                }
-                let mut url = mount
-                    .join(route)
-                    .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
-                url.set_fragment(Some(&reference.link.anchor.0));
-                let path = url
-                    .path()
-                    .strip_prefix(mount.path().trim_end_matches('/'))
-                    .unwrap_or(url.path());
-                backlinks.entry(target).or_default().push(Backlink {
-                    source_id: id.leaf().into(),
-                    title: doc.metadata.title.clone().unwrap_or_default(),
-                    path: format!("{path}#{}", url.fragment().unwrap_or_default()),
-                    excerpt: reference.excerpt.chars().take(280).collect(),
-                });
-            }
-        }
-        let mut files = BTreeMap::new();
-        let mut total_bytes = 0usize;
-        if options.rss {
-            if assembly.routes().keys().any(|route| {
-                let route = route.to_ascii_lowercase();
-                route == RSS_PATH || route.starts_with("rss.xml/")
-            }) {
-                return Err(failure(
-                    Code::OutputConflict,
-                    "RSS path conflicts with a site route",
-                ));
-            }
-            let bytes = rss::render(assembly, site, options, &mount)?;
-            total_bytes = bytes.len();
-            files.insert(RSS_PATH.into(), bytes);
-        }
-        let mut stylesheets = BTreeSet::from([
-            "vendor.css".into(),
-            "notebook.css".into(),
-            "plain.css".into(),
-            "project.css".into(),
-        ]);
-        let mut pages = BTreeMap::new();
+        let input = SiteRenderInput::resolve(assembly, registry, site, options)?;
+        let mut output = SiteRenderOutput::new();
+        input.render_feed(&mut output)?;
         for (route, intention) in assembly.routes() {
-            let mut context = base_context(assembly, site, options, route, &mount)?;
-            let bytes = match intention {
-                SiteRoute::Composed { assembly: page, .. } => {
-                    let result = self.render_mounted(
-                        page,
-                        registry,
-                        site,
-                        "publications/site_page.tera",
-                        Some(&context),
-                        &local_urls,
-                    )?;
-                    stylesheets.extend(result.stylesheets);
-                    pages.insert(route.clone(), result.manifest);
-                    result.html.into_bytes()
-                }
-                SiteRoute::Document { source } => {
-                    stylesheets.insert("article.css".into());
-                    let entry = catalog.resolve_resource(source)?;
-                    let doc = entry.handle().try_local_document()?;
-                    context.insert("page_id", source.id.leaf());
-                    context.insert("page_title", &entry.descriptor().title);
-                    context.insert("title", &entry.descriptor().title);
-                    context.insert("page_description", &entry.descriptor().description);
-                    context.insert("page_kind", &doc.kind);
-                    context.insert("page_author", &doc.metadata.authors);
-                    context.insert("page_published", &doc.metadata.published);
-                    context.insert("page_modified", &doc.metadata.modified);
-                    let tags = entry
-                        .descriptor()
-                        .topics
-                        .iter()
-                        .map(|tag| {
-                            let route = tag_route(tag)?;
-                            let target = assembly
-                                .routes()
-                                .contains_key(&route)
-                                .then(|| format!("/{route}"));
-                            Ok(json!({"name":tag,"target":target}))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    context.insert("page_tags", &tags);
-                    context.insert("page_comments", &doc.metadata.comments);
-                    context.insert(
-                        "page_backlinks",
-                        backlinks.get(&source.id).unwrap_or(&vec![]),
-                    );
-                    if doc.metadata.comments {
-                        stylesheets.insert("comments.css".into());
-                        let settings = options.discussion.as_ref().ok_or_else(|| {
-                            failure(
-                                Code::InvalidProperty,
-                                "comments require discussion settings",
-                            )
-                        })?;
-                        validate_discussion(settings)?;
-                        let term = format!("berlin:{}", source.id.leaf());
-                        let mut url = url::Url::parse(&format!(
-                            "https://github.com/{}/discussions",
-                            settings.repo
-                        ))
-                        .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
-                        url.query_pairs_mut()
-                            .append_pair("discussions_q", &format!("\"{term}\""));
-                        context.insert("page_discussion_term", &term);
-                        context.insert("page_discussion_url", url.as_str());
-                    }
-                    let original = entry
-                        .original_url()
-                        .map(str::parse)
-                        .transpose()
-                        .map_err(|e| failure(Code::UnsafeUrl, format!("source URL: {e}")))?
-                        .unwrap_or(
-                            mount
-                                .join(route)
-                                .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?,
-                        );
-                    let mut fragments = berlin_document_html::FragmentContext::default();
-                    let source_mount = catalog
-                        .options()
-                        .source_site_url
-                        .as_ref()
-                        .map(mount_url)
-                        .transpose()?
-                        .unwrap_or_else(|| mount.clone());
-                    let preview = doc
-                        .metadata
-                        .preview
-                        .as_ref()
-                        .map(|preview| {
-                            Ok(json!({
-                                "url": resolve_source_url(
-                                    &preview.source,
-                                    &original,
-                                    Some(&source_mount),
-                                )?.as_str(),
-                                "alt": preview.alt,
-                                "width": preview.width,
-                                "height": preview.height,
-                            }))
-                        })
-                        .transpose()?;
-                    context.insert("page_preview", &preview);
-                    walk_blocks(&doc.blocks, &mut |block| {
-                        if let Block::Figure(figure) = block {
-                            fragments.destinations.insert(
-                                figure.source.clone(),
-                                resolve_source_url(&figure.source, &original, Some(&source_mount))?
-                                    .to_string(),
-                            );
-                        }
-                        visit_block_inlines(block, &mut |inline| {
-                            let destination = match inline {
-                                Inline::Image { source, .. } => Some(source),
-                                Inline::Link { destination, .. }
-                                    if !destination.starts_with('#')
-                                        && !destination.starts_with("mailto:")
-                                        && !destination.starts_with("tel:") =>
-                                {
-                                    Some(destination)
-                                }
-                                _ => None,
-                            };
-                            if let Some(value) = destination {
-                                fragments.destinations.insert(
-                                    value.clone(),
-                                    resolve_source_url(value, &original, Some(&source_mount))?
-                                        .to_string(),
-                                );
-                            }
-                            Ok(())
-                        })
-                    })?;
-                    let body = semantic
-                        .render_fragment(&doc.blocks, &fragments, None, limits.output_bytes)
-                        .map_err(|e| failure(Code::TemplateContextFailure, e.to_string()))?
-                        .into_string();
-                    self.owned_page("publications/document.tera", Some(body), context, limits)?
-                        .into_bytes()
-                }
-                SiteRoute::Tag { label, resources } => {
-                    let children = resources
-                        .iter()
-                        .map(|r| ResourceCard::builder().resource(r.clone()).build())
-                        .collect::<Vec<_>>();
-                    let page = PublicationSpec::new(
-                        PublicationMetadata {
-                            id: PublicationId(format!("{}:tag:{label}", assembly.spec().id.0)),
-                            title: label.clone(),
-                            description: None,
-                        },
-                        Portfolio::builder().body(ViewFragment(children)).build(),
-                    )?;
-                    let page = PublicationAssembly::resolve(&page, catalog.clone(), registry)?;
-                    context.insert("tag_name", label);
-                    let result = self.render_mounted(
-                        &page,
-                        registry,
-                        site,
-                        "publications/site_page.tera",
-                        Some(&context),
-                        &local_urls,
-                    )?;
-                    stylesheets.extend(result.stylesheets);
-                    pages.insert(route.clone(), result.manifest);
-                    result.html.into_bytes()
-                }
-                SiteRoute::Redirect { target, source } => {
-                    context.insert("redirect_target", target);
-                    context.insert(
-                        "destination",
-                        mount
-                            .join(target)
-                            .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?
-                            .as_str(),
-                    );
-                    context.insert(
-                        "page_title",
-                        &catalog.resolve_resource(source)?.descriptor().title,
-                    );
-                    self.owned_page("publications/redirect.tera", None, context, limits)?
-                        .into_bytes()
-                }
-                SiteRoute::SearchPage => {
-                    stylesheets.insert("search.css".into());
-                    stylesheets.insert("overview.css".into());
-                    context.insert("search_index_version", assembly.composition_fingerprint());
-                    self.owned_page("search.tera", None, context, limits)?
-                        .into_bytes()
-                }
-                SiteRoute::SearchIndex { resources } => {
-                    search_index(assembly, resources)?.into_bytes()
-                }
-                SiteRoute::SearchClient => include_bytes!("../../support/web/search.js").to_vec(),
-            };
-            total_bytes = total_bytes
-                .checked_add(bytes.len())
-                .ok_or_else(|| failure(Code::ResourceLimit, "site output byte overflow"))?;
-            if total_bytes > limits.output_bytes {
-                return Err(failure(
-                    Code::ResourceLimit,
-                    "cumulative rendered site byte limit exceeded",
-                ));
-            }
-            files.insert(route.clone(), bytes);
+            let bytes = input.render_route(self, route, intention, &mut output)?;
+            output.install(route, bytes, assembly.catalog().limits())?;
         }
-        let render_input_fingerprint = fingerprint(
-            "resource-site-render-input/v1",
-            &(
-                assembly.composition_fingerprint(),
-                catalog.input_digest(),
-                catalog.original_urls_digest(),
-                &self.input_digests,
-                site,
-                options,
-                &stylesheets,
-            ),
-        )?;
-        let manifest = SiteManifest {
-            schema_version: 1,
-            site_id: assembly.spec().id.clone(),
-            catalog_digest: catalog.input_digest().into(),
-            queries: assembly.spec().queries.clone(),
-            source_scope: assembly.source_scope_evidence().clone(),
-            catalog_inputs: catalog.input_sources().to_vec(),
-            output: None,
-            composition_fingerprint: assembly.composition_fingerprint().into(),
-            render_input_fingerprint,
-            routes: files.keys().cloned().collect(),
-            pages,
-            render_inputs: self.input_digests.clone(),
-        };
-        Ok(HtmlSite {
-            files,
-            stylesheets,
-            manifest,
-        })
+        output.finish(self, &input)
     }
     fn owned_page(
         &self,
@@ -427,6 +93,532 @@ impl PublicationHtmlRenderer {
         render_template(&tera, template, &context, &store, "page", limits)
     }
 }
+struct SiteRenderInput<'a> {
+    assembly: &'a SiteAssembly,
+    registry: &'a ComponentRegistry,
+    site: &'a PublicationSite,
+    options: &'a SiteHtmlOptions,
+    mount: url::Url,
+    local_urls: BTreeMap<ResourceId, String>,
+    semantic: SemanticRenderer,
+    backlinks: BTreeMap<ResourceId, Vec<Backlink>>,
+}
+
+impl<'a> SiteRenderInput<'a> {
+    fn resolve(
+        assembly: &'a SiteAssembly,
+        registry: &'a ComponentRegistry,
+        site: &'a PublicationSite,
+        options: &'a SiteHtmlOptions,
+    ) -> Result<Self> {
+        let mount = mount_url(
+            &site
+                .url
+                .parse()
+                .map_err(|e| failure(Code::UnsafeUrl, format!("destination URL: {e}")))?,
+        )?;
+        let catalog = assembly.catalog();
+        validate_options(catalog, options)?;
+        let local_urls = site_urls(assembly, &mount)?;
+        let semantic =
+            SemanticRenderer::default().with_document_routes(semantic_routes(catalog, &local_urls));
+        let backlinks = collect_backlinks(assembly, &mount)?;
+        Ok(Self {
+            assembly,
+            registry,
+            site,
+            options,
+            mount,
+            local_urls,
+            semantic,
+            backlinks,
+        })
+    }
+
+    fn render_feed(&self, output: &mut SiteRenderOutput) -> Result<()> {
+        if !self.options.rss {
+            return Ok(());
+        }
+        if self.assembly.routes().keys().any(|route| {
+            let route = route.to_ascii_lowercase();
+            route == RSS_PATH || route.starts_with("rss.xml/")
+        }) {
+            return Err(failure(
+                Code::OutputConflict,
+                "RSS path conflicts with a site route",
+            ));
+        }
+        let bytes = rss::render(self.assembly, self.site, self.options, &self.mount)?;
+        output.install(RSS_PATH, bytes, self.assembly.catalog().limits())
+    }
+
+    fn render_route(
+        &self,
+        renderer: &PublicationHtmlRenderer,
+        route: &str,
+        intention: &SiteRoute,
+        output: &mut SiteRenderOutput,
+    ) -> Result<Vec<u8>> {
+        let mut context = base_context(self.assembly, self.site, self.options, route, &self.mount);
+        match intention {
+            SiteRoute::Composed { assembly: page, .. } => {
+                self.render_composed(renderer, route, page, &context, output)
+            }
+            SiteRoute::Document { source } => {
+                self.render_document(renderer, source, route, context, &mut output.stylesheets)
+            }
+            SiteRoute::Tag { label, resources } => {
+                let page = tag_page(self.assembly, self.registry, label, resources)?;
+                context.insert("tag_name", label);
+                self.render_composed(renderer, route, &page, &context, output)
+            }
+            SiteRoute::Redirect { target, source } => {
+                self.redirect(renderer, target, source, context)
+            }
+            SiteRoute::SearchPage => self.search_page(renderer, context, &mut output.stylesheets),
+            SiteRoute::SearchIndex { resources } => {
+                search_index(self.assembly, resources).map(String::into_bytes)
+            }
+            SiteRoute::SearchClient => Ok(include_bytes!("../../support/web/search.js").to_vec()),
+        }
+    }
+
+    fn render_composed(
+        &self,
+        renderer: &PublicationHtmlRenderer,
+        route: &str,
+        page: &PublicationAssembly,
+        context: &Context,
+        output: &mut SiteRenderOutput,
+    ) -> Result<Vec<u8>> {
+        let result = renderer.render_mounted(
+            page,
+            self.registry,
+            self.site,
+            "publications/site_page.tera",
+            Some(context),
+            &self.local_urls,
+        )?;
+        output.stylesheets.extend(result.stylesheets);
+        output.pages.insert(route.into(), result.manifest);
+        Ok(result.html.into_bytes())
+    }
+
+    fn render_document(
+        &self,
+        renderer: &PublicationHtmlRenderer,
+        source: &ResourceRef,
+        route: &str,
+        mut context: Context,
+        stylesheets: &mut BTreeSet<String>,
+    ) -> Result<Vec<u8>> {
+        stylesheets.insert("article.css".into());
+        let catalog = self.assembly.catalog();
+        let entry = catalog.resolve_resource(source)?;
+        let doc = entry.handle().try_local_document()?;
+        let backlinks = self
+            .backlinks
+            .get(&source.id)
+            .map_or(&[][..], Vec::as_slice);
+        insert_document_context(&mut context, self.assembly, source, entry, doc, backlinks)?;
+        if doc.metadata.comments {
+            stylesheets.insert("comments.css".into());
+            insert_discussion_context(&mut context, self.options, &source.id)?;
+        }
+        let addresses = DocumentAddresses::resolve(catalog, entry, route, &self.mount)?;
+        context.insert("page_preview", &addresses.preview(doc)?);
+        let body = self.render_document_body(doc, &addresses)?;
+        renderer
+            .owned_page(
+                "publications/document.tera",
+                Some(body),
+                context,
+                catalog.limits(),
+            )
+            .map(String::into_bytes)
+    }
+
+    fn render_document_body(
+        &self,
+        document: &Document,
+        addresses: &DocumentAddresses,
+    ) -> Result<String> {
+        let mut fragments = berlin_document_html::FragmentContext::default();
+        crate::visit_resource_urls(
+            &document.blocks,
+            crate::FragmentLinks::Preserve,
+            &mut |source| {
+                fragments.destinations.insert(
+                    source.to_owned(),
+                    addresses.resolve_url(source)?.to_string(),
+                );
+                Ok(())
+            },
+        )?;
+        self.semantic
+            .render_fragment(
+                &document.blocks,
+                &fragments,
+                None,
+                self.assembly.catalog().limits().output_bytes,
+            )
+            .map(|html| html.into_string())
+            .map_err(|e| failure(Code::TemplateContextFailure, e.to_string()))
+    }
+
+    fn redirect(
+        &self,
+        renderer: &PublicationHtmlRenderer,
+        target: &str,
+        source: &ResourceRef,
+        mut context: Context,
+    ) -> Result<Vec<u8>> {
+        context.insert("redirect_target", target);
+        context.insert(
+            "destination",
+            self.mount
+                .join(target)
+                .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?
+                .as_str(),
+        );
+        context.insert(
+            "page_title",
+            &self
+                .assembly
+                .catalog()
+                .resolve_resource(source)?
+                .descriptor()
+                .title,
+        );
+        renderer
+            .owned_page(
+                "publications/redirect.tera",
+                None,
+                context,
+                self.assembly.catalog().limits(),
+            )
+            .map(String::into_bytes)
+    }
+
+    fn search_page(
+        &self,
+        renderer: &PublicationHtmlRenderer,
+        mut context: Context,
+        stylesheets: &mut BTreeSet<String>,
+    ) -> Result<Vec<u8>> {
+        stylesheets.insert("search.css".into());
+        stylesheets.insert("overview.css".into());
+        context.insert(
+            "search_index_version",
+            self.assembly.composition_fingerprint(),
+        );
+        renderer
+            .owned_page(
+                "search.tera",
+                None,
+                context,
+                self.assembly.catalog().limits(),
+            )
+            .map(String::into_bytes)
+    }
+}
+
+struct SiteRenderOutput {
+    files: BTreeMap<String, Vec<u8>>,
+    total_bytes: usize,
+    stylesheets: BTreeSet<String>,
+    pages: BTreeMap<String, PublicationManifest>,
+}
+
+impl SiteRenderOutput {
+    fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            total_bytes: 0,
+            stylesheets: BTreeSet::from([
+                "vendor.css".into(),
+                "notebook.css".into(),
+                "plain.css".into(),
+                "project.css".into(),
+            ]),
+            pages: BTreeMap::new(),
+        }
+    }
+
+    fn install(&mut self, route: &str, bytes: Vec<u8>, limits: &PublicationLimits) -> Result<()> {
+        let total = self
+            .total_bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| failure(Code::ResourceLimit, "site output byte overflow"))?;
+        if total > limits.output_bytes {
+            return Err(failure(
+                Code::ResourceLimit,
+                "cumulative rendered site byte limit exceeded",
+            ));
+        }
+        self.total_bytes = total;
+        self.files.insert(route.into(), bytes);
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        renderer: &PublicationHtmlRenderer,
+        input: &SiteRenderInput<'_>,
+    ) -> Result<HtmlSite> {
+        let SiteRenderInput {
+            assembly,
+            site,
+            options,
+            ..
+        } = input;
+        let catalog = assembly.catalog();
+        let render_input_fingerprint = fingerprint(
+            "resource-site-render-input/v1",
+            &(
+                assembly.composition_fingerprint(),
+                catalog.input_digest(),
+                catalog.original_urls_digest(),
+                &renderer.input_digests,
+                site,
+                options,
+                &self.stylesheets,
+            ),
+        )?;
+        let manifest = SiteManifest {
+            schema_version: 1,
+            site_id: assembly.spec().id.clone(),
+            catalog_digest: catalog.input_digest().into(),
+            queries: assembly.spec().queries.clone(),
+            source_scope: assembly.source_scope_evidence().clone(),
+            catalog_inputs: catalog.input_sources().to_vec(),
+            output: None,
+            composition_fingerprint: assembly.composition_fingerprint().into(),
+            render_input_fingerprint,
+            routes: self.files.keys().cloned().collect(),
+            pages: self.pages,
+            render_inputs: renderer.input_digests.clone(),
+        };
+        Ok(HtmlSite {
+            files: self.files,
+            stylesheets: self.stylesheets,
+            manifest,
+        })
+    }
+}
+
+fn validate_options(catalog: &PublicationCatalog, options: &SiteHtmlOptions) -> Result<()> {
+    let limits = catalog.limits();
+    for value in options
+        .github
+        .iter()
+        .chain(options.linkedin.iter())
+        .chain(options.twitter.iter())
+    {
+        if value.len() > catalog.options().resource_limits.url_bytes {
+            return Err(failure(
+                Code::ResourceLimit,
+                "profile URL byte limit exceeded",
+            ));
+        }
+        let url: url::Url = value
+            .parse()
+            .map_err(|e| failure(Code::UnsafeUrl, format!("profile URL: {e}")))?;
+        validate_public_url(&url)?;
+    }
+    if options
+        .description
+        .as_ref()
+        .is_some_and(|s| s.len() > limits.string_bytes)
+    {
+        return Err(failure(
+            Code::ResourceLimit,
+            "site description byte limit exceeded",
+        ));
+    }
+    Ok(())
+}
+
+fn site_urls(assembly: &SiteAssembly, mount: &url::Url) -> Result<BTreeMap<ResourceId, String>> {
+    let mut local_urls = BTreeMap::new();
+    for (id, route) in assembly.document_routes() {
+        local_urls.insert(
+            id.clone(),
+            mount
+                .join(route)
+                .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?
+                .to_string(),
+        );
+    }
+    Ok(local_urls)
+}
+
+fn collect_backlinks(
+    assembly: &SiteAssembly,
+    mount: &url::Url,
+) -> Result<BTreeMap<ResourceId, Vec<Backlink>>> {
+    let catalog = assembly.catalog();
+    let mut backlinks = BTreeMap::<ResourceId, Vec<Backlink>>::new();
+    for (id, route) in assembly.document_routes() {
+        let doc = catalog.get(id)?.handle().try_local_document()?;
+        let mut seen = BTreeSet::new();
+        for reference in doc.references() {
+            let target = ResourceId::local(&reference.link.target.0)?;
+            if target == *id || !seen.insert((target.clone(), reference.passage)) {
+                continue;
+            }
+            let mut url = mount
+                .join(route)
+                .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
+            url.set_fragment(Some(&reference.link.anchor.0));
+            let path = url
+                .path()
+                .strip_prefix(mount.path().trim_end_matches('/'))
+                .unwrap_or(url.path());
+            backlinks.entry(target).or_default().push(Backlink {
+                source_id: id.leaf().into(),
+                title: doc.metadata.title.clone().unwrap_or_default(),
+                path: format!("{path}#{}", url.fragment().unwrap_or_default()),
+                excerpt: reference.excerpt.chars().take(280).collect(),
+            });
+        }
+    }
+    Ok(backlinks)
+}
+
+fn tag_page(
+    assembly: &SiteAssembly,
+    registry: &ComponentRegistry,
+    label: &str,
+    resources: &[ResourceRef],
+) -> Result<PublicationAssembly> {
+    let children = resources
+        .iter()
+        .map(|r| ResourceCard::builder().resource(r.clone()).build())
+        .collect::<Vec<_>>();
+    let page = PublicationSpec::new(
+        PublicationMetadata {
+            id: PublicationId(format!("{}:tag:{label}", assembly.spec().id.0)),
+            title: label.into(),
+            description: None,
+        },
+        Portfolio::builder().body(ViewFragment(children)).build(),
+    )?;
+    PublicationAssembly::resolve(&page, assembly.catalog().clone(), registry)
+}
+
+fn insert_document_context(
+    context: &mut Context,
+    assembly: &SiteAssembly,
+    source: &ResourceRef,
+    entry: &ResourceEntry,
+    doc: &Document,
+    backlinks: &[Backlink],
+) -> Result<()> {
+    context.insert("page_id", source.id.leaf());
+    context.insert("page_title", &entry.descriptor().title);
+    context.insert("title", &entry.descriptor().title);
+    context.insert("page_description", &entry.descriptor().description);
+    context.insert("page_kind", &doc.kind);
+    context.insert("page_author", &doc.metadata.authors);
+    context.insert("page_published", &doc.metadata.published);
+    context.insert("page_modified", &doc.metadata.modified);
+    let tags = entry
+        .descriptor()
+        .topics
+        .iter()
+        .map(|tag| {
+            let route = tag_route(tag)?;
+            let target = assembly
+                .routes()
+                .contains_key(&route)
+                .then(|| format!("/{route}"));
+            Ok(json!({"name":tag,"target":target}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    context.insert("page_tags", &tags);
+    context.insert("page_comments", &doc.metadata.comments);
+    context.insert("page_backlinks", backlinks);
+    Ok(())
+}
+
+fn insert_discussion_context(
+    context: &mut Context,
+    options: &SiteHtmlOptions,
+    id: &ResourceId,
+) -> Result<()> {
+    let settings = options.discussion.as_ref().ok_or_else(|| {
+        failure(
+            Code::InvalidProperty,
+            "comments require discussion settings",
+        )
+    })?;
+    validate_discussion(settings)?;
+    let term = format!("berlin:{}", id.leaf());
+    let mut url = url::Url::parse(&format!("https://github.com/{}/discussions", settings.repo))
+        .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
+    url.query_pairs_mut()
+        .append_pair("discussions_q", &format!("\"{term}\""));
+    context.insert("page_discussion_term", &term);
+    context.insert("page_discussion_url", url.as_str());
+    Ok(())
+}
+
+struct DocumentAddresses {
+    original: url::Url,
+    source_mount: url::Url,
+}
+
+impl DocumentAddresses {
+    fn resolve(
+        catalog: &PublicationCatalog,
+        entry: &ResourceEntry,
+        route: &str,
+        mount: &url::Url,
+    ) -> Result<Self> {
+        let original = entry
+            .original_url()
+            .map(str::parse)
+            .transpose()
+            .map_err(|e| failure(Code::UnsafeUrl, format!("source URL: {e}")))?
+            .unwrap_or(
+                mount
+                    .join(route)
+                    .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?,
+            );
+        let source_mount = catalog
+            .options()
+            .source_site_url
+            .as_ref()
+            .map(mount_url)
+            .transpose()?
+            .unwrap_or_else(|| mount.clone());
+        Ok(Self {
+            original,
+            source_mount,
+        })
+    }
+
+    fn resolve_url(&self, value: &str) -> Result<url::Url> {
+        resolve_source_url(value, &self.original, Some(&self.source_mount))
+    }
+
+    fn preview(&self, doc: &Document) -> Result<Option<Value>> {
+        doc.metadata
+            .preview
+            .as_ref()
+            .map(|preview| {
+                Ok(json!({
+                    "url": self.resolve_url(&preview.source)?.as_str(),
+                    "alt": preview.alt,
+                    "width": preview.width,
+                    "height": preview.height,
+                }))
+            })
+            .transpose()
+    }
+}
+
 fn tag_route(tag: &str) -> Result<String> {
     use slugify::slugify;
     let slug = slugify!(tag);
@@ -441,7 +633,7 @@ fn base_context(
     options: &SiteHtmlOptions,
     route: &str,
     mount: &url::Url,
-) -> Result<Context> {
+) -> Context {
     let mut c = Context::new();
     c.insert("config_site_url", mount.as_str().trim_end_matches('/'));
     c.insert(
@@ -496,7 +688,7 @@ fn base_context(
             "/"
         },
     );
-    Ok(c)
+    c
 }
 fn validate_discussion(settings: &DiscussionSettings) -> Result<()> {
     if settings.repo.split('/').count() != 2
@@ -514,79 +706,106 @@ fn validate_discussion(settings: &DiscussionSettings) -> Result<()> {
             "invalid discussion repository",
         ));
     }
-    if let Some(theme) = &settings.theme {
-        let url: url::Url = theme
-            .parse()
-            .map_err(|e| failure(Code::UnsafeUrl, format!("discussion theme: {e}")))?;
-        validate_public_url(&url)?;
-        if url.scheme() != "https" {
-            return Err(failure(Code::UnsafeUrl, "discussion theme must use HTTPS"));
-        }
+    settings
+        .theme
+        .as_deref()
+        .map_or(Ok(()), validate_discussion_theme)
+}
+
+fn validate_discussion_theme(theme: &str) -> Result<()> {
+    let url: url::Url = theme
+        .parse()
+        .map_err(|e| failure(Code::UnsafeUrl, format!("discussion theme: {e}")))?;
+    validate_public_url(&url)?;
+    if url.scheme() != "https" {
+        return Err(failure(Code::UnsafeUrl, "discussion theme must use HTTPS"));
     }
     Ok(())
 }
 fn search_index(assembly: &SiteAssembly, resources: &[ResourceRef]) -> Result<String> {
-    let catalog = assembly.catalog();
-    let mut documents = Vec::new();
-    for reference in resources {
-        let entry = catalog.resolve_resource(reference)?;
-        let descriptor = entry.descriptor();
-        let path = if let Some(route) = assembly.document_routes().get(&reference.id) {
-            route.clone()
-        } else {
-            entry
-                .original_url()
-                .ok_or_else(|| failure(Code::UnsafeUrl, "search resource needs a URL"))?
-                .into()
-        };
-        let mut sections = vec![
-            json!({"heading":"","fragment":null,"text":descriptor.description.as_deref().unwrap_or_default()}),
-        ];
-        if let ResourceHandle::Local(local) = entry.handle() {
-            // Only an explicitly selected local search source contributes body text.
-            walk_blocks(&local.document().blocks, &mut |block| {
-                if let Block::Section { id, title, .. } = block {
-                    sections.push(json!({"heading":plain_text(title),"fragment":id.0,"text":""}));
-                }
-                let text = match block {
-                    Block::Paragraph { content } | Block::Heading { content, .. } => {
-                        Some(plain_text(content))
-                    }
-                    Block::Code(code) => Some(format!(
-                        "{} {}",
-                        code.caption
-                            .as_ref()
-                            .map(|c| plain_text(c))
-                            .unwrap_or_default(),
-                        code.value
-                    )),
-                    Block::Math { tex } => Some(tex.clone()),
-                    Block::Equation(equation) => {
-                        Some(format!("{} {}", equation.tex, equation.number))
-                    }
-                    Block::Figure(figure) => figure.caption.clone(),
-                    Block::Table(table) => Some(
-                        table
-                            .rows
-                            .iter()
-                            .flat_map(|row| row.cells.iter())
-                            .map(|cell| plain_text(cell))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
-                    _ => None,
-                };
-                if let Some(text) = text {
-                    let section = sections.last_mut().expect("initial section");
-                    section["text"] = json!(
-                        section["text"].as_str().unwrap_or_default().to_owned() + " " + &text
-                    );
-                }
-                Ok(())
-            })?;
-        }
-        documents.push(json!({"title":descriptor.title,"kind":descriptor.kind,"tags":descriptor.topics,"path":path,"sections":sections}));
+    let documents = resources
+        .iter()
+        .map(|reference| search_document(assembly, reference))
+        .collect::<Result<Vec<_>>>()?;
+    let tag_paths = search_tag_paths(assembly, resources)?;
+    serde_json::to_string(&json!({"schema_version":1,"documents":documents,"tag_paths":tag_paths}))
+        .map_err(|e| failure(Code::InvalidProperty, e.to_string()))
+}
+
+fn search_document(assembly: &SiteAssembly, reference: &ResourceRef) -> Result<Value> {
+    let entry = assembly.catalog().resolve_resource(reference)?;
+    let descriptor = entry.descriptor();
+    let path = assembly
+        .document_routes()
+        .get(&reference.id)
+        .map(String::as_str)
+        .or_else(|| entry.original_url())
+        .ok_or_else(|| failure(Code::UnsafeUrl, "search resource needs a URL"))?;
+    let sections = search_sections(entry)?;
+    Ok(
+        json!({"title":descriptor.title,"kind":descriptor.kind,"tags":descriptor.topics,"path":path,"sections":sections}),
+    )
+}
+
+fn search_sections(entry: &ResourceEntry) -> Result<Vec<Value>> {
+    let summary = entry
+        .descriptor()
+        .description
+        .as_deref()
+        .unwrap_or_default();
+    let mut sections = vec![json!({"heading":"","fragment":null,"text":summary})];
+    if let ResourceHandle::Local(local) = entry.handle() {
+        walk_blocks(&local.document().blocks, &mut |block| {
+            add_search_block(&mut sections, block);
+            Ok(())
+        })?;
     }
+    Ok(sections)
+}
+
+fn add_search_block(sections: &mut Vec<Value>, block: &Block) {
+    if let Block::Section { id, title, .. } = block {
+        sections.push(json!({"heading":plain_text(title),"fragment":id.0,"text":""}));
+    }
+    if let Some(text) = block_text(block) {
+        let section = sections.last_mut().expect("initial section");
+        section["text"] =
+            json!(section["text"].as_str().unwrap_or_default().to_owned() + " " + &text);
+    }
+}
+
+fn block_text(block: &Block) -> Option<String> {
+    match block {
+        Block::Paragraph { content } | Block::Heading { content, .. } => Some(plain_text(content)),
+        Block::Code(code) => Some(format!(
+            "{} {}",
+            code.caption
+                .as_ref()
+                .map(|content| plain_text(content))
+                .unwrap_or_default(),
+            code.value
+        )),
+        Block::Math { tex } => Some(tex.clone()),
+        Block::Equation(equation) => Some(format!("{} {}", equation.tex, equation.number)),
+        Block::Figure(figure) => figure.caption.clone(),
+        Block::Table(table) => Some(
+            table
+                .rows
+                .iter()
+                .flat_map(|row| row.cells.iter())
+                .map(|cell| plain_text(cell))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    }
+}
+
+fn search_tag_paths(
+    assembly: &SiteAssembly,
+    resources: &[ResourceRef],
+) -> Result<BTreeMap<String, String>> {
+    let catalog = assembly.catalog();
     let mut tag_paths = BTreeMap::new();
     let mut tag_keys = BTreeMap::new();
     for (route, intention) in assembly.routes() {
@@ -603,6 +822,5 @@ fn search_index(assembly: &SiteAssembly, resources: &[ResourceRef]) -> Result<St
             }
         }
     }
-    serde_json::to_string(&json!({"schema_version":1,"documents":documents,"tag_paths":tag_paths}))
-        .map_err(|e| failure(Code::InvalidProperty, e.to_string()))
+    Ok(tag_paths)
 }

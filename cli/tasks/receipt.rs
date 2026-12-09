@@ -1,3 +1,4 @@
+use super::TextSourceKind;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::btree_map::Entry;
@@ -91,30 +92,6 @@ pub(super) fn write(context: ReceiptContext<'_>) -> Result<(), Error> {
 }
 
 pub(super) fn capture(context: ReceiptContext<'_>) -> Result<BuildReceipt, Error> {
-    let inputs = {
-        let mut inputs = BTreeMap::new();
-        for snapshot in context.consumed_inputs {
-            let uri = url::Url::from_file_path(&snapshot.path)
-                .map_err(|_| anyhow::anyhow!("invalid consumed input path"))?
-                .to_string();
-            inputs.insert(
-                uri,
-                InputReceipt {
-                    path: display_path(context.project.root(), &snapshot.path),
-                    sha256: snapshot.sha256.clone(),
-                    content_id: None,
-                },
-            );
-        }
-        collect_source_inputs(
-            &mut inputs,
-            context.project.root(),
-            context.plan,
-            context.artifacts,
-        )?;
-        enrich_content_ids(&mut inputs, context.plan, context.artifacts)?;
-        inputs.into_values().collect()
-    };
     let receipt = BuildReceipt {
         schema_version: 1,
         berlin_version: crate::version::berlin(),
@@ -131,7 +108,7 @@ pub(super) fn capture(context: ReceiptContext<'_>) -> Result<BuildReceipt, Error
             .unwrap_or_default()
             .as_secs(),
         duration_ms: context.duration.as_millis().try_into().unwrap_or(u64::MAX),
-        inputs,
+        inputs: collect_receipt_inputs(&context)?,
         outputs: if context.error.is_none() {
             match context.outputs {
                 Outputs::Installed(roots) => output_receipts(context.project.root(), roots)?,
@@ -292,6 +269,31 @@ fn is_source_node(node: &PipelineNode) -> bool {
     )
 }
 
+fn collect_receipt_inputs(context: &ReceiptContext<'_>) -> Result<Vec<InputReceipt>, Error> {
+    let mut inputs = BTreeMap::new();
+    for snapshot in context.consumed_inputs {
+        let uri = url::Url::from_file_path(&snapshot.path)
+            .map_err(|_| anyhow::anyhow!("invalid consumed input path"))?
+            .to_string();
+        inputs.insert(
+            uri,
+            InputReceipt {
+                path: display_path(context.project.root(), &snapshot.path),
+                sha256: snapshot.sha256.clone(),
+                content_id: None,
+            },
+        );
+    }
+    collect_source_inputs(
+        &mut inputs,
+        context.project.root(),
+        context.plan,
+        context.artifacts,
+    )?;
+    enrich_content_ids(&mut inputs, context.plan, context.artifacts)?;
+    Ok(inputs.into_values().collect())
+}
+
 fn collect_artifact_inputs(
     inputs: &mut BTreeMap<String, InputReceipt>,
     project_root: &Path,
@@ -299,52 +301,66 @@ fn collect_artifact_inputs(
 ) -> Result<(), Error> {
     match artifact {
         RuntimeArtifact::LatexSources(sources) => {
-            for source in sources {
-                collect_text_inputs(inputs, project_root, std::slice::from_ref(&source.text));
-                collect_text_inputs(inputs, project_root, &source.snapshot.dependencies);
-                for resource in &source.snapshot.resources {
-                    inputs.entry(resource.uri.clone()).or_insert(InputReceipt {
-                        path: source_path(project_root, &resource.uri, &resource.path),
-                        sha256: digest(&resource.bytes),
-                        content_id: None,
-                    });
+            collect_paper_inputs(inputs, project_root, sources)
+        }
+        RuntimeArtifact::TextSources(batch) => {
+            collect_text_inputs(inputs, project_root, &batch.files);
+            if batch.kind == TextSourceKind::Org {
+                for source in &batch.files {
+                    if let Some(input) = inputs.get_mut(&source.uri) {
+                        input.content_id = org_content_id(&source.text);
+                    }
                 }
             }
-        }
-        RuntimeArtifact::OrgSources(sources) => {
-            collect_text_inputs(inputs, project_root, sources);
-            for source in sources {
-                if let Some(input) = inputs.get_mut(&source.uri) {
-                    input.content_id = org_content_id(&source.text);
-                }
-            }
-        }
-        RuntimeArtifact::MarkdownSources(sources)
-        | RuntimeArtifact::DataSources(sources)
-        | RuntimeArtifact::CssSources(sources) => {
-            collect_text_inputs(inputs, project_root, sources)
         }
         RuntimeArtifact::StaticSources {
             source_root,
             snapshot,
-            ..
         } => {
-            for file in snapshot.iter() {
-                let path = source_root.join(&file.relative);
-                let uri = url::Url::from_file_path(&path)
-                    .map_err(|_| anyhow::anyhow!("invalid asset input path"))?
-                    .to_string();
-                inputs.entry(uri.clone()).or_insert(InputReceipt {
-                    path: source_path(project_root, &uri, &path),
-                    sha256: digest(&file.bytes),
-                    content_id: None,
-                });
-            }
+            collect_asset_inputs(inputs, project_root, source_root, snapshot)?;
         }
         RuntimeArtifact::Catalog(_)
         | RuntimeArtifact::Composed(_)
         | RuntimeArtifact::ExternalResources(_)
         | RuntimeArtifact::Documents(_) => {}
+    }
+    Ok(())
+}
+
+fn collect_paper_inputs(
+    inputs: &mut BTreeMap<String, InputReceipt>,
+    project_root: &Path,
+    sources: &[super::paper::Source],
+) {
+    for source in sources {
+        collect_text_inputs(inputs, project_root, std::slice::from_ref(&source.text));
+        collect_text_inputs(inputs, project_root, &source.snapshot.dependencies);
+        for resource in &source.snapshot.resources {
+            inputs.entry(resource.uri.clone()).or_insert(InputReceipt {
+                path: source_path(project_root, &resource.uri, &resource.path),
+                sha256: digest(&resource.bytes),
+                content_id: None,
+            });
+        }
+    }
+}
+
+fn collect_asset_inputs(
+    inputs: &mut BTreeMap<String, InputReceipt>,
+    project_root: &Path,
+    source_root: &Path,
+    snapshot: &[super::graphics::Input],
+) -> Result<(), Error> {
+    for file in snapshot {
+        let path = source_root.join(&file.relative);
+        let uri = url::Url::from_file_path(&path)
+            .map_err(|_| anyhow::anyhow!("invalid asset input path"))?
+            .to_string();
+        inputs.entry(uri.clone()).or_insert(InputReceipt {
+            path: source_path(project_root, &uri, &path),
+            sha256: digest(&file.bytes),
+            content_id: None,
+        });
     }
     Ok(())
 }
@@ -546,11 +562,14 @@ mod tests {
             .unwrap();
         let artifacts = HashMap::from([(
             load.id.clone(),
-            RuntimeArtifact::MarkdownSources(vec![SourceFile {
-                uri: url::Url::from_file_path(&source).unwrap().to_string(),
-                path: source,
-                text: "consumed source".into(),
-            }]),
+            RuntimeArtifact::text(
+                super::TextSourceKind::Markdown,
+                vec![SourceFile {
+                    uri: url::Url::from_file_path(&source).unwrap().to_string(),
+                    path: source,
+                    text: "consumed source".into(),
+                }],
+            ),
         )]);
         write(ReceiptContext {
             consumed_inputs: &snapshots,
@@ -611,7 +630,7 @@ mod tests {
         collect_artifact_inputs(
             &mut inputs,
             root.path(),
-            &RuntimeArtifact::OrgSources(vec![source.clone()]),
+            &RuntimeArtifact::text(super::TextSourceKind::Org, vec![source.clone()]),
         )
         .unwrap();
         assert_eq!(inputs[&source.uri].sha256, digest(source.text.as_bytes()));
@@ -669,11 +688,14 @@ mod tests {
                 },
             ));
         let sources = |name: &str| {
-            RuntimeArtifact::MarkdownSources(vec![SourceFile {
-                path: PathBuf::from(format!("/project/{name}.md")),
-                uri: format!("file:///project/{name}.md"),
-                text: name.into(),
-            }])
+            RuntimeArtifact::text(
+                super::TextSourceKind::Markdown,
+                vec![SourceFile {
+                    path: PathBuf::from(format!("/project/{name}.md")),
+                    uri: format!("file:///project/{name}.md"),
+                    text: name.into(),
+                }],
+            )
         };
         let artifacts = HashMap::from([
             (NodeId::from("loaded"), sources("loaded")),

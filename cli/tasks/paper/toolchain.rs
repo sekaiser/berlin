@@ -25,43 +25,87 @@ fn fingerprint_for(
     figures: bool,
     paper: bool,
 ) -> Result<Option<String>, Error> {
+    if has_search_overrides() {
+        return Ok(None);
+    }
+    let tools = required_tools(engine, bibliography.is_some(), figures, paper);
+    let Some(identities) = immutable_tools(&tools)? else {
+        return Ok(None);
+    };
+    let kpsewhich = executable("kpsewhich").context("missing kpsewhich")?;
+    let Some(roots) = immutable_texmf(&kpsewhich)? else {
+        return Ok(None);
+    };
+    let Some(resources) = immutable_resources(&kpsewhich, engine, bibliography, figures)? else {
+        return Ok(None);
+    };
+    // Include uncommitted converter changes in development builds. We compute
+    // this once per compilation operation, not per paper.
+    let berlin = file_hash(&env::current_exe()?)?;
+    Ok(Some(hash(&serde_json::to_vec(&(
+        identities,
+        roots,
+        resources,
+        berlin,
+        fingerprint_environment(),
+    ))?)))
+}
+
+fn immutable_texmf(kpsewhich: &Path) -> Result<Option<String>, Error> {
+    let roots = probe(kpsewhich, &["--var-value=TEXMF"])?;
+    Ok(immutable_search_roots(&roots).then_some(roots))
+}
+
+fn has_search_overrides() -> bool {
     // Search overrides can introduce dependencies not represented by TEXMF.
-    if env::vars_os().any(|(name, _)| {
+    env::vars_os().any(|(name, _)| {
         let name = name.to_string_lossy();
         ["TEX", "BIB", "BST", "MKTEX", "PANDOC"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
-    }) {
-        return Ok(None);
-    }
+    })
+}
+
+fn required_tools(engine: &str, bibliography: bool, figures: bool, paper: bool) -> Vec<&str> {
     let mut tools = vec![engine, "kpsewhich"];
     if paper {
         tools.push("pandoc");
     }
-    if bibliography.is_some() {
+    if bibliography {
         tools.push("bibtex");
     }
     if figures {
         tools.push("dvisvgm");
         tools.push("pdfinfo");
     }
-    let mut identities = Vec::new();
-    for name in tools {
+    tools
+}
+
+#[derive(serde::Serialize)]
+struct ToolIdentity(String, PathBuf, String);
+
+fn immutable_tools(tools: &[&str]) -> Result<Option<Vec<ToolIdentity>>, Error> {
+    let mut identities = Vec::with_capacity(tools.len());
+    for &name in tools {
         let path = executable(name).with_context(|| format!("unable to locate {name}"))?;
         if !path.starts_with("/nix/store") || !path.canonicalize()?.starts_with("/nix/store") {
             return Ok(None);
         }
-        identities.push((
+        identities.push(ToolIdentity(
             name.to_owned(),
             path.clone(),
             probe(&path, &[if name == "pdfinfo" { "-v" } else { "--version" }])?,
         ));
     }
-    let kpsewhich = executable("kpsewhich").context("missing kpsewhich")?;
-    let roots = probe(&kpsewhich, &["--var-value=TEXMF"])?;
-    if !immutable_search_roots(&roots) {
-        return Ok(None);
-    }
+    Ok(Some(identities))
+}
+
+fn immutable_resources(
+    kpsewhich: &Path,
+    engine: &str,
+    bibliography: Option<&str>,
+    figures: bool,
+) -> Result<Option<Vec<PathBuf>>, Error> {
     let mut resources = Vec::new();
     let mut names = vec![format!("{engine}.fmt")];
     if let Some(style) = bibliography {
@@ -72,7 +116,7 @@ fn fingerprint_for(
     }
     for name in names {
         let resolved = probe(
-            &kpsewhich,
+            kpsewhich,
             &[
                 &format!("--progname={engine}"),
                 if engine == "lualatex" {
@@ -89,9 +133,10 @@ fn fingerprint_for(
         }
         resources.push(path);
     }
-    // Includes uncommitted converter changes in development builds, not merely
-    // the package version. Computed once per compilation operation, not per paper.
-    let berlin = file_hash(&env::current_exe()?)?;
+    Ok(Some(resources))
+}
+
+fn fingerprint_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut environment = env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
@@ -105,13 +150,7 @@ fn fingerprint_for(
         })
         .collect::<Vec<_>>();
     environment.sort();
-    Ok(Some(hash(&serde_json::to_vec(&(
-        identities,
-        roots,
-        resources,
-        berlin,
-        environment,
-    ))?)))
+    environment
 }
 
 fn immutable_search_roots(roots: &str) -> bool {
@@ -176,26 +215,44 @@ pub(in crate::tasks) fn immutable_inputs(work: &Path) -> Result<bool, Error> {
     let work = work.canonicalize()?;
     let mut found = false;
     for entry in fs::read_dir(&work)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|e| e != "fls") {
-            continue;
-        }
-        let recorder = fs::read_to_string(path)?;
-        for input in recorder
-            .lines()
-            .filter_map(|line| line.strip_prefix("INPUT "))
-        {
-            found = true;
-            let path = work.join(input).canonicalize()?;
-            if !path.starts_with(&work)
-                && !path.starts_with("/nix/store")
-                && path != Path::new("/dev/null")
-            {
-                return Ok(false);
-            }
+        match recorded_inputs(&work, &entry?.path())? {
+            RecordedInputs::Empty => {}
+            RecordedInputs::Immutable => found = true,
+            RecordedInputs::Mutable => return Ok(false),
         }
     }
     Ok(found)
+}
+
+fn recorded_inputs(work: &Path, path: &Path) -> Result<RecordedInputs, Error> {
+    if path.extension().is_none_or(|extension| extension != "fls") {
+        return Ok(RecordedInputs::Empty);
+    }
+    check_recorded_inputs(work, &fs::read_to_string(path)?)
+}
+
+enum RecordedInputs {
+    Empty,
+    Immutable,
+    Mutable,
+}
+
+fn check_recorded_inputs(work: &Path, recorder: &str) -> Result<RecordedInputs, Error> {
+    let mut scope = RecordedInputs::Empty;
+    for input in recorder
+        .lines()
+        .filter_map(|line| line.strip_prefix("INPUT "))
+    {
+        let path = work.join(input).canonicalize()?;
+        if !path.starts_with(work)
+            && !path.starts_with("/nix/store")
+            && path != Path::new("/dev/null")
+        {
+            return Ok(RecordedInputs::Mutable);
+        }
+        scope = RecordedInputs::Immutable;
+    }
+    Ok(scope)
 }
 
 #[cfg(test)]
@@ -216,5 +273,21 @@ mod tests {
         )));
         assert!(!immutable_search_roots("{relative,/nix/store/example}"));
         assert!(!immutable_search_roots(""));
+    }
+
+    #[test]
+    fn recorder_requires_inputs_bound_to_the_workspace_or_an_immutable_installation() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let work = sandbox.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("paper.tex"), b"captured input").unwrap();
+        fs::write(sandbox.path().join("custom.sty"), b"mutable input").unwrap();
+        let recorder = work.join("paper.fls");
+        fs::write(&recorder, b"OUTPUT paper.pdf\n").unwrap();
+        assert!(!immutable_inputs(&work).unwrap());
+        fs::write(&recorder, b"INPUT paper.tex\n").unwrap();
+        assert!(immutable_inputs(&work).unwrap());
+        fs::write(&recorder, b"INPUT paper.tex\nINPUT ../custom.sty\n").unwrap();
+        assert!(!immutable_inputs(&work).unwrap());
     }
 }

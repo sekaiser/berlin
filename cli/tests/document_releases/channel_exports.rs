@@ -481,3 +481,186 @@ fn x_manual_reports_and_dev_approvals_survive_sqlite_backup() {
     assert!(!r.status.success());
     assert!(!root.path().join("no-external-tools").exists());
 }
+
+#[cfg(unix)]
+fn fake_curl(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = root.join("no-external-tools");
+    fs::create_dir(&bin).unwrap();
+    let script = bin.join("curl");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+url= method= headers= output= body=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --url) url=$2; shift ;;
+    --request) method=$2; shift ;;
+    --dump-header) headers=$2; shift ;;
+    --output) output=$2; shift ;;
+    --data-binary) body=${2#@}; shift ;;
+    --proto) [ "$2" = '=https' ] || exit 1; shift ;;
+  esac
+  shift
+done
+while IFS= read -r line; do
+  case "$line" in
+    'url = "'*) url=${line#'url = "'}; url=${url%'"'} ;;
+  esac
+done
+case "$method $url" in
+  'GET https://dev.to/api/users/me')
+    printf '%s' '{"username":"alice"}' > "$output"
+    printf '200' ;;
+  'POST https://dev.to/api/articles')
+    [ -s "$body" ] || exit 1
+    printf '%s' '{"id":7,"published_at":null,"user":{"username":"alice"},"url":"https://dev.to/alice/note"}' > "$output"
+    printf '201' ;;
+  'GET https://api.linkedin.com/v2/userinfo')
+    printf '%s' '{"sub":"alice_test","name":"Alice Example"}' > "$output"
+    printf '200' ;;
+  'POST https://api.linkedin.com/rest/images?action=initializeUpload')
+    [ -s "$body" ] || exit 1
+    printf '%s' '{"value":{"image":"urn:li:image:cover","uploadUrl":"https://www.linkedin.com/dms-uploads/cover"}}' > "$output"
+    printf '200' ;;
+  'PUT https://www.linkedin.com/dms-uploads/cover')
+    IFS= read -r bytes < "$body" || :
+    [ "$bytes" = 'public teaser bytes' ] || exit 1
+    printf '201' ;;
+  'POST https://api.linkedin.com/rest/posts')
+    [ -s "$body" ] || exit 1
+    printf 'HTTP/1.1 201 Created\r\nx-restli-id: urn:li:share:123456\r\n\r\n' > "$headers"
+    printf '201' ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn approved_channel_packages_can_be_delivered_and_inspected_with_an_offline_transport() {
+    let (root, _) = package();
+    let root = root.path();
+    success(run(root, &["state", "migrate"]));
+    fake_curl(root);
+
+    let status: Value = serde_json::from_str(&success(run(
+        root,
+        &["announcement", "linkedin", "status", "--account", "alice"],
+    )))
+    .unwrap();
+    assert_eq!(status["member"], Value::Null);
+    let callback = "https://example.com/oauth/linkedin.html";
+    let page: Value = serde_json::from_str(&success(run(
+        root,
+        &[
+            "announcement",
+            "linkedin",
+            "callback-page",
+            "--url",
+            callback,
+            "--output",
+            "static/oauth/linkedin.html",
+        ],
+    )))
+    .unwrap();
+    assert_eq!(page["remote_io"], false);
+    assert!(root.join("static/oauth/linkedin.html").is_file());
+    let authorization: Value = serde_json::from_str(&success(run(
+        root,
+        &[
+            "announcement",
+            "linkedin",
+            "auth-start",
+            "--account",
+            "alice",
+            "--client-id",
+            "fixture",
+            "--redirect-uri",
+            callback,
+        ],
+    )))
+    .unwrap();
+    assert_eq!(authorization["redirect_uri"], callback);
+
+    let credential = "BERLIN_TEST_CHANNEL_CREDENTIAL";
+    let authenticated = |args: &[&str]| {
+        success(
+            berlin(root)
+                .env(credential, "synthetic-token")
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+
+    let connect = authenticated(&[
+        "announcement",
+        "linkedin",
+        "connect",
+        "--account",
+        "alice",
+        "--token-env",
+        credential,
+        "--confirm-member",
+        "urn:li:person:alice_test",
+    ]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&connect).unwrap()["authorized"],
+        true
+    );
+
+    for (channel, state) in [("linkedin", "submitted"), ("devto", "draft_created")] {
+        let captured = success(review(root, channel, &[]));
+        let captured: Value = serde_json::from_str(&captured).unwrap();
+        let id = captured["review_id"].as_str().unwrap();
+        success(review(root, channel, &["--approve", id]));
+        let delivery = [
+            "announcement",
+            "deliver",
+            "review",
+            "--document",
+            "note",
+            "--account",
+            "alice",
+            "--channel",
+            channel,
+            "--confirm",
+            id,
+            "--token-env",
+            credential,
+        ];
+        let submitted: Value = serde_json::from_str(&authenticated(&delivery)).unwrap();
+        assert_eq!(submitted["state"], state);
+        assert_eq!(submitted["review"], id);
+        // A retry only reads the settled receipt.
+        let retry: Value = serde_json::from_str(&authenticated(&delivery)).unwrap();
+        assert_eq!(submitted, retry);
+        if channel == "devto" {
+            let reconciled: Value = serde_json::from_str(&authenticated(&[
+                "announcement",
+                "reconcile",
+                id,
+                "--draft",
+                "7",
+                "--token-env",
+                credential,
+            ]))
+            .unwrap();
+            assert_eq!(reconciled, submitted);
+        }
+    }
+
+    let status = success(run(
+        root,
+        &["announcement", "status", "review", "--account", "alice"],
+    ));
+    assert!(status.contains("LinkedIn accepted submission; live visibility not checked"));
+    assert!(status.contains("Alternative text: A public diagram"));
+    assert!(status.contains("Substack publication: not set"));
+    assert!(status.contains("Approved; no publication reported"));
+}

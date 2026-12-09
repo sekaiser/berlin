@@ -1,3 +1,7 @@
+#[path = "support/preview_server.rs"]
+mod preview_server;
+use preview_server::Server;
+
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -234,13 +238,6 @@ fn p09_preview_selects_the_output_and_watches_overrides_without_output_loops() {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let project = project();
     let root = project.path();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -425,6 +422,7 @@ fn p09_preview_selects_the_output_and_watches_overrides_without_output_loops() {
     )
     .unwrap();
     wait("Edited source title");
+    server.stop();
 }
 
 #[test]
@@ -606,13 +604,6 @@ fn preview_replaces_named_source_root_subscriptions_after_configuration_changes(
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().join("site");
     fs::create_dir(&root).unwrap();
@@ -642,7 +633,7 @@ pipeline site {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let server_log = tempfile::NamedTempFile::new().unwrap();
-    let mut server = Server(
+    let server = Server(
         Command::new(env!("CARGO_BIN_EXE_bln"))
             .env("BERLIN_DIR", &root)
             .env("BERLIN_THEME_DIR", repository().join("themes"))
@@ -709,7 +700,7 @@ pipeline site {
     wait("Inactive root edit");
     resource("original", "Reattached root edit observed");
     wait("Reattached root edit observed");
-    assert!(server.0.try_wait().unwrap().is_none());
+    server.stop();
 }
 
 #[test]

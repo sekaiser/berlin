@@ -1,11 +1,7 @@
 //! DEV draft delivery only. Credentials and remote response bodies never enter state.
 use super::*;
 use serde_json::Value;
-use std::{
-    fs,
-    io::{Read, Write},
-    process::{Command, Stdio},
-};
+use std::process::Command;
 #[cfg(test)]
 mod tests;
 
@@ -23,36 +19,53 @@ pub(crate) struct Event {
 impl Event {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         release::validate_id(&self.review)?;
-        if let Some(attempt) = &self.linkedin {
-            attempt.target.validate()?;
-            if self.remote_id.is_some()
-                || !matches!(
-                    self.state.as_str(),
-                    "started"
-                        | "submitting"
-                        | "unknown"
-                        | "rejected"
-                        | "submitted"
-                        | "reconciled"
-                        | "reported"
-                )
-            {
-                bail!("invalid LinkedIn delivery state");
-            }
-            if let Some(image) = &attempt.image_urn {
-                super::linkedin::urn(image, "urn:li:image:")?;
-            }
-            let complete = self.settled();
-            if complete != attempt.post_urn.is_some() || complete != self.url.is_some() {
-                bail!("invalid LinkedIn delivery outcome");
-            }
-            if let Some(id) = &attempt.post_urn
-                && self.url.as_ref() != Some(&super::linkedin::post_url(id)?)
-            {
-                bail!("LinkedIn post URL/URN mismatch");
-            }
-            return Ok(());
+        match &self.linkedin {
+            Some(attempt) => self.validate_linkedin_attempt(attempt),
+            None => self.validate_dev_attempt(),
         }
+    }
+
+    fn validate_linkedin_attempt(&self, attempt: &super::linkedin::Attempt) -> Result<(), Error> {
+        self.validate_linkedin_state(attempt)?;
+        if let Some(image) = &attempt.image_urn {
+            super::linkedin::urn(image, "urn:li:image:")?;
+        }
+        self.validate_linkedin_outcome(attempt)
+    }
+
+    fn validate_linkedin_state(&self, attempt: &super::linkedin::Attempt) -> Result<(), Error> {
+        attempt.target.validate()?;
+        if self.remote_id.is_some()
+            || !matches!(
+                self.state.as_str(),
+                "started"
+                    | "submitting"
+                    | "unknown"
+                    | "rejected"
+                    | "submitted"
+                    | "reconciled"
+                    | "reported"
+            )
+        {
+            bail!("invalid LinkedIn delivery state");
+        }
+        Ok(())
+    }
+
+    fn validate_linkedin_outcome(&self, attempt: &super::linkedin::Attempt) -> Result<(), Error> {
+        let complete = self.settled();
+        if complete != attempt.post_urn.is_some() || complete != self.url.is_some() {
+            bail!("invalid LinkedIn delivery outcome");
+        }
+        if let Some(id) = &attempt.post_urn
+            && self.url.as_ref() != Some(&super::linkedin::post_url(id)?)
+        {
+            bail!("LinkedIn post URL/URN mismatch");
+        }
+        Ok(())
+    }
+
+    fn validate_dev_attempt(&self) -> Result<(), Error> {
         if !matches!(
             self.state.as_str(),
             "started" | "unknown" | "rejected" | "draft_created" | "reconciled"
@@ -66,19 +79,16 @@ impl Event {
         {
             bail!("invalid DEV delivery outcome");
         }
-        if let Some(url) = &self.url
-            && (url.scheme() != "https"
-                || url.host_str() != Some("dev.to")
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.port().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some())
+        if self
+            .url
+            .as_ref()
+            .is_some_and(|url| !valid_dev_draft_url(url))
         {
             bail!("invalid DEV draft URL");
         }
         Ok(())
     }
+
     pub(crate) fn settled(&self) -> bool {
         matches!(
             self.state.as_str(),
@@ -95,20 +105,28 @@ impl Event {
                 if snapshot.channel == Channel::LinkedIn
                     && snapshot.linkedin.as_ref() == Some(&a.target) =>
             {
-                if (snapshot.image.is_none() && a.image_urn.is_some())
-                    || (matches!(
-                        self.state.as_str(),
-                        "submitting" | "unknown" | "submitted" | "reconciled" | "reported"
-                    ) && snapshot.image.is_some() != a.image_urn.is_some())
-                {
-                    bail!("LinkedIn media differs from the approval");
-                }
+                self.matches_linkedin_media(snapshot.image.is_some(), a.image_urn.is_some())?;
             }
             None if snapshot.channel == Channel::DevTo => {}
             _ => bail!("delivery channel or member differs from the approval"),
         }
         Ok(())
     }
+    fn matches_linkedin_media(&self, approved: bool, uploaded: bool) -> Result<(), Error> {
+        let submitting = [
+            "submitting",
+            "unknown",
+            "submitted",
+            "reconciled",
+            "reported",
+        ]
+        .contains(&self.state.as_str());
+        if (!approved && uploaded) || (submitting && approved != uploaded) {
+            bail!("LinkedIn media differs from the approval");
+        }
+        Ok(())
+    }
+
     pub(crate) fn follows(&self, previous: Option<&Self>) -> bool {
         let Some(old) = previous else {
             return self.state == "started";
@@ -121,32 +139,40 @@ impl Event {
         if old.state == "rejected" {
             return self.state == "started";
         }
-        if let Some(current) = &self.linkedin {
-            let valid = matches!(
-                (old.state.as_str(), self.state.as_str()),
-                ("started", "submitting" | "rejected")
-                    | (
-                        "submitting",
-                        "submitted" | "unknown" | "rejected" | "reconciled" | "reported"
-                    )
-                    | ("unknown", "reconciled" | "reported")
-            );
-            valid
-                && (old.state == "started"
-                    || old
-                        .linkedin
-                        .as_ref()
-                        .is_some_and(|old| old.image_urn == current.image_urn))
-        } else {
-            matches!(
-                (old.state.as_str(), self.state.as_str()),
-                (
-                    "started",
-                    "unknown" | "rejected" | "draft_created" | "reconciled"
-                ) | ("unknown", "reconciled")
-            )
+        match &self.linkedin {
+            Some(current) => self.follows_linkedin(old, current),
+            None => self.follows_dev(old),
         }
     }
+
+    fn follows_linkedin(&self, old: &Self, current: &super::linkedin::Attempt) -> bool {
+        let valid = matches!(
+            (old.state.as_str(), self.state.as_str()),
+            ("started", "submitting" | "rejected")
+                | (
+                    "submitting",
+                    "submitted" | "unknown" | "rejected" | "reconciled" | "reported"
+                )
+                | ("unknown", "reconciled" | "reported")
+        );
+        valid
+            && (old.state == "started"
+                || old
+                    .linkedin
+                    .as_ref()
+                    .is_some_and(|old| old.image_urn == current.image_urn))
+    }
+
+    fn follows_dev(&self, old: &Self) -> bool {
+        matches!(
+            (old.state.as_str(), self.state.as_str()),
+            (
+                "started",
+                "unknown" | "rejected" | "draft_created" | "reconciled"
+            ) | ("unknown", "reconciled")
+        )
+    }
+
     pub(crate) fn publication(&self) -> Option<super::Publication> {
         if self.linkedin.is_none() || !self.settled() {
             return None;
@@ -165,6 +191,16 @@ impl Event {
         })
     }
 }
+fn valid_dev_draft_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("dev.to")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 pub(super) struct Response {
     pub status: u16,
     pub body: Value,
@@ -193,76 +229,112 @@ impl Curl {
 }
 impl Transport for Curl {
     fn request(&mut self, method: &str, path: &str, body: Option<&str>) -> Result<Response, Error> {
-        if !path.starts_with("/api/")
-            || !path
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/_".contains(&b))
-        {
-            bail!("invalid DEV endpoint");
-        }
-        let mut input = tempfile::NamedTempFile::new()?;
-        if let Some(body) = body {
-            input.write_all(body.as_bytes())?;
-            input.flush()?;
-        }
+        self.request_with(Command::new("curl"), method, path, body)
+    }
+}
+
+impl Curl {
+    fn request_with(
+        &self,
+        mut command: Command,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<Response, Error> {
+        validate_dev_endpoint(path)?;
+        let payload = curl::payload(body.map(str::as_bytes))?;
         let output = tempfile::NamedTempFile::new()?;
-        let mut command = Command::new("curl");
-        command
-            .args([
-                "-q",
-                "--silent",
-                "--show-error",
-                "--proto",
-                "=https",
-                "--max-time",
-                "30",
-                "--connect-timeout",
-                "10",
-                "--max-filesize",
-                "2097152",
-                "--request",
-                method,
-                "--url",
-                &format!("https://dev.to{path}"),
-                "--header",
-                "Accept: application/vnd.forem.api-v1+json",
-                "--header",
-                "Content-Type: application/json",
-                "--output",
-            ])
-            .arg(output.path())
-            .args(["--write-out", "%{http_code}", "--config", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if body.is_some() {
-            command
-                .arg("--data-binary")
-                .arg(format!("@{}", input.path().display()));
-        }
-        let mut child = command.spawn().context("DEV delivery requires curl")?;
+        configure_dev_command(
+            &mut command,
+            method,
+            path,
+            output.path(),
+            body.map(|_| payload.path()),
+        );
         let token = self.token.replace('\\', "\\\\").replace('"', "\\\"");
-        child
-            .stdin
-            .take()
-            .context("missing curl stdin")?
-            .write_all(format!("header = \"api-key: {token}\"\n").as_bytes())?;
-        let response = child.wait_with_output()?;
-        if !response.status.success() {
-            bail!("DEV request did not return a complete response");
-        }
-        let status = String::from_utf8(response.stdout)?.parse()?;
-        let mut bytes = Vec::new();
-        fs::File::open(output.path())?
-            .take(2 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 2 * 1024 * 1024 {
-            bail!("DEV response exceeds size limit");
-        }
-        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let status = curl::status(
+            &mut command,
+            &format!("header = \"api-key: {token}\"\n"),
+            "DEV delivery requires curl",
+            "DEV request did not return a complete response",
+        )?;
+        let body = curl::body(
+            output.path(),
+            2 * 1024 * 1024,
+            "DEV response exceeds size limit",
+        )?;
         Ok(Response { status, body })
     }
 }
+
+fn validate_dev_endpoint(path: &str) -> Result<(), Error> {
+    if !path.starts_with("/api/")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_".contains(&b))
+    {
+        bail!("invalid DEV endpoint");
+    }
+    Ok(())
+}
+
+fn configure_dev_command(
+    command: &mut Command,
+    method: &str,
+    path: &str,
+    output: &Path,
+    input: Option<&Path>,
+) {
+    command
+        .args([
+            "-q",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--max-time",
+            "30",
+            "--connect-timeout",
+            "10",
+            "--max-filesize",
+            "2097152",
+            "--request",
+            method,
+            "--url",
+            &format!("https://dev.to{path}"),
+            "--header",
+            "Accept: application/vnd.forem.api-v1+json",
+            "--header",
+            "Content-Type: application/json",
+            "--output",
+        ])
+        .arg(output)
+        .args(["--write-out", "%{http_code}", "--config", "-"]);
+    if let Some(input) = input {
+        command
+            .arg("--data-binary")
+            .arg(format!("@{}", input.display()));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn curl_transport_forwards_post_data_and_reads_the_bounded_response() {
+    let curl = Curl {
+        token: "example-token".into(),
+    };
+    let response = curl
+        .request_with(
+            super::curl::canned_response(),
+            "POST",
+            "/api/articles",
+            Some(r#"{"article":{"published":false}}"#),
+        )
+        .unwrap();
+    assert_eq!(response.status, 201);
+    assert_eq!(response.body["ok"], true);
+}
+
 fn owner(transport: &mut impl Transport, snapshot: &Snapshot) -> Result<(), Error> {
     let response = transport.request("GET", "/api/users/me", None)?;
     if response.status != 200
@@ -307,19 +379,10 @@ pub(super) fn deliver_with(
     snapshot: &Snapshot,
     transport: &mut impl Transport,
 ) -> Result<Event, Error> {
-    snapshot.validate()?;
-    if snapshot.channel != Channel::DevTo {
-        bail!("only DEV draft delivery is implemented");
-    }
-    let id = snapshot.id()?;
+    let id = approved_dev_id(snapshot)?;
     let mut db = crate::tasks::state::Store::open(project.root())?;
-    if let Some(last) = db.delivery_events(Some(&id))?.last() {
-        if matches!(last.state.as_str(), "draft_created" | "reconciled") {
-            return Ok(last.clone());
-        }
-        if last.state != "rejected" {
-            bail!("previous delivery is uncertain; reconcile it before retrying");
-        }
+    if let Some(last) = prior_dev_delivery(&db, &id)? {
+        return Ok(last);
     }
     owner(transport, snapshot)?;
     let started = Event {
@@ -333,36 +396,81 @@ pub(super) fn deliver_with(
     if let Some(existing) = db.begin_delivery(&started)? {
         return Ok(existing);
     }
+    submit_draft(&mut db, snapshot, transport, started)
+}
+
+fn approved_dev_id(snapshot: &Snapshot) -> Result<String, Error> {
+    snapshot.validate()?;
+    if snapshot.channel != Channel::DevTo {
+        bail!("only DEV draft delivery is implemented");
+    }
+    snapshot.id()
+}
+
+fn submit_draft(
+    db: &mut crate::tasks::state::Store,
+    snapshot: &Snapshot,
+    transport: &mut impl Transport,
+    started: Event,
+) -> Result<Event, Error> {
     let response = transport.request("POST", "/api/articles", Some(&snapshot.text));
-    let mut event = match response {
-        Ok(r)
-            if r.status == 201
-                && r.body["id"].as_u64().is_some_and(|id| id > 0)
-                && r.body.get("published_at") == Some(&Value::Null)
-                && r.body["user"]["username"].as_str() == Some(snapshot.account.as_str())
-                && r.body["url"].as_str().is_some() =>
-        {
-            draft(
-                snapshot,
-                r.body["id"].as_u64().unwrap(),
-                r.body["url"].as_str().unwrap(),
-            )
-            .unwrap_or_else(|_| Event {
-                state: "unknown".into(),
-                ..started.clone()
-            })
+    let mut event = delivery_outcome(response, snapshot, started);
+    event.at_unix_seconds = super::now()?;
+    db.finish_delivery(&event)?;
+    report_delivery_outcome(event)
+}
+
+fn prior_dev_delivery(db: &crate::tasks::state::Store, id: &str) -> Result<Option<Event>, Error> {
+    if let Some(last) = db.delivery_events(Some(id))?.pop() {
+        if matches!(last.state.as_str(), "draft_created" | "reconciled") {
+            return Ok(Some(last));
         }
-        Ok(r) if (400..500).contains(&r.status) && !matches!(r.status, 408 | 409) => Event {
-            state: "rejected".into(),
+        if last.state != "rejected" {
+            bail!("previous delivery is uncertain; reconcile it before retrying");
+        }
+    }
+    Ok(None)
+}
+
+fn delivery_outcome(
+    response: Result<Response, Error>,
+    snapshot: &Snapshot,
+    started: Event,
+) -> Event {
+    match response {
+        Ok(response) if accepted_draft(&response, snapshot) => draft(
+            snapshot,
+            response.body["id"].as_u64().unwrap(),
+            response.body["url"].as_str().unwrap(),
+        )
+        .unwrap_or(Event {
+            state: "unknown".into(),
             ..started
-        },
+        }),
+        Ok(response)
+            if (400..500).contains(&response.status) && !matches!(response.status, 408 | 409) =>
+        {
+            Event {
+                state: "rejected".into(),
+                ..started
+            }
+        }
         _ => Event {
             state: "unknown".into(),
             ..started
         },
-    };
-    event.at_unix_seconds = super::now()?;
-    db.finish_delivery(&event)?;
+    }
+}
+
+fn accepted_draft(response: &Response, snapshot: &Snapshot) -> bool {
+    response.status == 201
+        && response.body["id"].as_u64().is_some_and(|id| id > 0)
+        && response.body.get("published_at") == Some(&Value::Null)
+        && response.body["user"]["username"].as_str() == Some(snapshot.account.as_str())
+        && response.body["url"].is_string()
+}
+
+fn report_delivery_outcome(event: Event) -> Result<Event, Error> {
     if event.state == "unknown" {
         bail!("DEV delivery outcome is unknown; inspect drafts and reconcile before retrying");
     }
@@ -397,45 +505,26 @@ pub(super) fn reconcile_with(
         bail!("reconciliation requires an approved DEV draft");
     }
     let mut db = crate::tasks::state::Store::open(project.root())?;
-    let history = db.history()?;
-    if super::require_approval(&history, &snapshot.id()?)?
-        .approval
-        .snapshot
-        != *snapshot
-    {
-        bail!("approved payload differs");
-    }
-    let events = db.delivery_events(Some(&snapshot.id()?))?;
-    let last = events
-        .last()
-        .context("no DEV delivery intent to reconcile")?;
+    let last = last_approved_event(&db, snapshot)?;
     if matches!(last.state.as_str(), "draft_created" | "reconciled") && last.remote_id == Some(id) {
-        return Ok(last.clone());
+        return Ok(last);
     }
     if !matches!(last.state.as_str(), "started" | "unknown") {
         bail!("no uncertain DEV delivery to reconcile");
     }
+    reconcile_draft(&mut db, snapshot, id, transport)
+}
+
+fn reconcile_draft(
+    db: &mut crate::tasks::state::Store,
+    snapshot: &Snapshot,
+    id: u64,
+    transport: &mut impl Transport,
+) -> Result<Event, Error> {
     owner(transport, snapshot)?;
     let response = transport.request("GET", &format!("/api/articles/{id}"), None)?;
-    let expected: Value = serde_json::from_str(&snapshot.text)?;
+    verify_remote_draft(&response, snapshot, id)?;
     let body = &response.body;
-    if response.status != 200
-        || body["id"].as_u64() != Some(id)
-        || body["user"]["username"].as_str() != Some(snapshot.account.as_str())
-        || body.get("published_at") != Some(&Value::Null)
-        || body["title"] != expected["article"]["title"]
-        || body["body_markdown"] != expected["article"]["body_markdown"]
-        || body["canonical_url"] != expected["article"]["canonical_url"]
-        || body.get("cover_image") != Some(&expected["article"]["main_image"])
-        || remote_tags(body) != Some(expected_tags(&expected))
-        || expected["article"]
-            .get("description")
-            .is_some_and(|description| body.get("description") != Some(description))
-    {
-        bail!(
-            "remote DEV draft does not match the approved author, content, canonical URL, cover image and tags"
-        );
-    }
     let mut event = draft(
         snapshot,
         id,
@@ -447,6 +536,48 @@ pub(super) fn reconcile_with(
     db.finish_delivery(&event)?;
     Ok(event)
 }
+fn last_approved_event(
+    db: &crate::tasks::state::Store,
+    snapshot: &Snapshot,
+) -> Result<Event, Error> {
+    let history = db.history()?;
+    let id = snapshot.id()?;
+    if super::require_approval(&history, &id)?.approval.snapshot != *snapshot {
+        bail!("approved payload differs");
+    }
+    db.delivery_events(Some(&id))?
+        .pop()
+        .context("no DEV delivery intent to reconcile")
+}
+
+fn verify_remote_draft(response: &Response, snapshot: &Snapshot, id: u64) -> Result<(), Error> {
+    let expected: Value = serde_json::from_str(&snapshot.text)?;
+    let body = &response.body;
+    if response.status != 200
+        || body["id"].as_u64() != Some(id)
+        || body["user"]["username"].as_str() != Some(snapshot.account.as_str())
+        || body.get("published_at") != Some(&Value::Null)
+        || !draft_contents_match(body, &expected)
+    {
+        bail!(
+            "remote DEV draft does not match the approved author, content, canonical URL, cover image and tags"
+        );
+    }
+    Ok(())
+}
+
+fn draft_contents_match(body: &Value, expected: &Value) -> bool {
+    let article = &expected["article"];
+    ["title", "body_markdown", "canonical_url"]
+        .into_iter()
+        .all(|field| body[field] == article[field])
+        && body.get("cover_image") == Some(&article["main_image"])
+        && remote_tags(body) == Some(expected_tags(expected))
+        && article
+            .get("description")
+            .is_none_or(|description| body.get("description") == Some(description))
+}
+
 fn remote_tags(body: &Value) -> Option<Vec<String>> {
     let mut tags = body["tag_list"]
         .as_array()?

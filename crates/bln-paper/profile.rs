@@ -29,174 +29,270 @@ pub fn inspect_source(source: &str) -> Result<SourceDetails, Error> {
     let (preamble, _) = source
         .split_once(r"\begin{document}")
         .ok_or_else(|| unsupported("expected one expanded LaTeX document"))?;
-    let mut rest = preamble.trim();
-    let mut class = false;
-    let mut hyperref = false;
-    let mut date = None;
-    let mut document_class = String::new();
-    let mut macros = String::new();
-    let mut tikz_libraries = Vec::new();
-    while !rest.is_empty() {
-        let (command, tail) = command(rest)?;
-        if matches!(command, "newcommand" | "providecommand" | "renewcommand") {
-            let definition = crate::tex::macro_definition(rest)?;
-            macros.push_str(definition);
-            macros.push('\n');
-            rest = rest[definition.len()..].trim();
-            continue;
+    let preamble = Preamble::parse(preamble)?;
+    let document_class = preamble
+        .document_class
+        .filter(|_| preamble.hyperref)
+        .ok_or_else(|| unsupported("the expanded paper requires a document class and hyperref"))?;
+    let (bibliography, bibliography_style) = bibliography_in(&source)?;
+    Ok(SourceDetails {
+        bibliography,
+        bibliography_style,
+        date: preamble.date,
+        document_class,
+        macros: preamble.macros,
+        tikz_libraries: preamble.tikz_libraries,
+    })
+}
+
+#[derive(Default)]
+struct Preamble {
+    document_class: Option<String>,
+    hyperref: bool,
+    date: Option<String>,
+    macros: String,
+    tikz_libraries: Vec<String>,
+}
+
+impl Preamble {
+    fn parse(source: &str) -> Result<Self, Error> {
+        let mut preamble = Self::default();
+        let mut rest = source.trim();
+        while !rest.is_empty() {
+            let (command, tail) = command(rest)?;
+            if ["newcommand", "providecommand", "renewcommand"].contains(&command) {
+                let definition = crate::tex::macro_definition(rest)?;
+                preamble.macros.push_str(definition);
+                preamble.macros.push('\n');
+                rest = rest[definition.len()..].trim();
+                continue;
+            }
+            let (options, tail) = options(tail)?;
+            let (value, tail) = group(tail)?;
+            preamble.apply(command, options, value)?;
+            rest = tail.trim();
         }
-        let (options, tail) = options(tail)?;
-        let (value, tail) = group(tail)?;
+        Ok(preamble)
+    }
+
+    fn apply(&mut self, command: &str, options: &str, value: &str) -> Result<(), Error> {
         match command {
-            "documentclass" if !class && crate::tex::simple_name(value) => {
-                if !options.split(',').all(|v| {
-                    matches!(
-                        v.trim(),
-                        "" | "10pt"
-                            | "11pt"
-                            | "12pt"
-                            | "a4paper"
-                            | "letterpaper"
-                            | "oneside"
-                            | "twoside"
-                            | "openany"
-                            | "openright"
-                    )
-                }) {
-                    return Err(unsupported("unsupported article class options"));
-                }
-                class = true;
-                document_class = value.into();
+            "documentclass" if self.document_class.is_none() && crate::tex::simple_name(value) => {
+                validate_class_options(options)?;
+                self.document_class = Some(value.into());
             }
             "usepackage" => {
                 for package in value.split(',').map(str::trim) {
-                    match package {
-                        "amsmath" | "amssymb" | "amsfonts" | "graphicx" | "tikz"
-                            if options.is_empty() => {}
-                        "hyperref"
-                            if options
-                                .split(',')
-                                .all(|v| matches!(v.trim(), "" | "hidelinks" | "pdfusetitle")) =>
-                        {
-                            hyperref = true
-                        }
-                        _ => {
-                            return Err(unsupported(format!(
-                                "unsupported package or options: '{package}'"
-                            )));
-                        }
-                    }
+                    self.hyperref |= validate_package(package, options)?;
                 }
             }
-            "date" if options.is_empty() => {
-                if date.replace(value.to_owned()).is_some() {
+            _ => self.apply_without_options(command, options, value)?,
+        }
+        Ok(())
+    }
+
+    fn apply_without_options(
+        &mut self,
+        command: &str,
+        options: &str,
+        value: &str,
+    ) -> Result<(), Error> {
+        if !options.is_empty() {
+            return Err(unsupported_preamble(command));
+        }
+        match command {
+            "date" => {
+                if self.date.replace(value.to_owned()).is_some() {
                     return Err(unsupported("duplicate date command"));
                 }
             }
-            "title" | "author" if options.is_empty() => {}
-            "usetikzlibrary" if options.is_empty() => {
-                for library in value.split(',').map(str::trim) {
-                    if library.is_empty()
-                        || !library
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-                    {
-                        return Err(unsupported("TikZ library must be a literal name"));
-                    }
-                    tikz_libraries.push(library.into());
-                }
-            }
-            _ => {
-                return Err(unsupported(format!(
-                    "unsupported preamble command '\\{command}'"
-                )));
-            }
+            "title" | "author" => {}
+            "usetikzlibrary" => self.tikz_libraries.extend(parse_libraries(value)?),
+            _ => return Err(unsupported_preamble(command)),
         }
-        rest = tail.trim();
+        Ok(())
     }
-    if !class || !hyperref {
-        return Err(unsupported(
-            "the expanded paper requires a document class and hyperref",
-        ));
+}
+
+fn unsupported_preamble(command: &str) -> Error {
+    unsupported(format!("unsupported preamble command '\\{command}'"))
+}
+
+fn validate_class_options(options: &str) -> Result<(), Error> {
+    const ALLOWED: &[&str] = &[
+        "",
+        "10pt",
+        "11pt",
+        "12pt",
+        "a4paper",
+        "letterpaper",
+        "oneside",
+        "twoside",
+        "openany",
+        "openright",
+    ];
+    if options
+        .split(',')
+        .all(|option| ALLOWED.contains(&option.trim()))
+    {
+        Ok(())
+    } else {
+        Err(unsupported("unsupported article class options"))
     }
-    let mut rest = source.as_str();
-    let mut bibliography = None;
-    let mut bibliography_style = "plain".to_owned();
+}
+
+fn validate_package(package: &str, options: &str) -> Result<bool, Error> {
+    const PLAIN: &[&str] = &["amsmath", "amssymb", "amsfonts", "graphicx", "tikz"];
+    if PLAIN.contains(&package) && options.is_empty() {
+        return Ok(false);
+    }
+    const HYPERREF: &[&str] = &["", "hidelinks", "pdfusetitle"];
+    if package == "hyperref"
+        && options
+            .split(',')
+            .all(|option| HYPERREF.contains(&option.trim()))
+    {
+        return Ok(true);
+    }
+    Err(unsupported(format!(
+        "unsupported package or options: '{package}'"
+    )))
+}
+
+fn parse_libraries(value: &str) -> Result<Vec<String>, Error> {
+    value.split(',').map(str::trim).map(parse_library).collect()
+}
+
+fn parse_library(library: &str) -> Result<String, Error> {
+    if !library.is_empty()
+        && library
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    {
+        Ok(library.into())
+    } else {
+        Err(unsupported("TikZ library must be a literal name"))
+    }
+}
+
+fn bibliography_in(source: &str) -> Result<(Option<String>, String), Error> {
+    let mut settings = BibliographySettings::default();
+    let mut rest = source;
     while let Some(index) = rest.find('\\') {
         let (name, tail) = command(&rest[index..])?;
-        rest = tail;
+        rest = settings.apply(name, tail)?;
+    }
+    Ok((settings.name.map(str::to_owned), settings.style))
+}
+
+struct BibliographySettings<'a> {
+    name: Option<&'a str>,
+    style: String,
+}
+
+impl Default for BibliographySettings<'_> {
+    fn default() -> Self {
+        Self {
+            name: None,
+            style: "plain".into(),
+        }
+    }
+}
+
+const OUTSIDE_PROFILE: &[&str] = &[
+    "input",
+    "include",
+    "def",
+    "gdef",
+    "newenvironment",
+    "newtheorem",
+    "setcounter",
+    "addtocounter",
+    "numberwithin",
+];
+
+impl<'a> BibliographySettings<'a> {
+    fn apply(&mut self, name: &str, rest: &'a str) -> Result<&'a str, Error> {
+        if OUTSIDE_PROFILE.contains(&name) {
+            return Err(unsupported(format!(
+                "'\\{name}' must be expanded by the source loader or is outside the paper profile"
+            )));
+        }
         match name {
-            "input" | "include" | "def" | "gdef" | "newenvironment" | "newtheorem"
-            | "setcounter" | "addtocounter" | "numberwithin" => {
-                return Err(unsupported(format!(
-                    "'\\{name}' must be expanded by the source loader or is outside the paper profile"
-                )));
-            }
             "begin" => {
                 let (environment, tail) = group(rest)?;
-                if !matches!(
-                    environment,
-                    "document"
-                        | "abstract"
-                        | "equation"
-                        | "equation*"
-                        | "align*"
-                        | "aligned"
-                        | "bmatrix"
-                        | "pmatrix"
-                        | "matrix"
-                        | "cases"
-                        | "table"
-                        | "tabular"
-                        | "itemize"
-                        | "enumerate"
-                        | "quote"
-                        | "figure"
-                        | "tikzpicture"
-                        | "scope"
-                ) {
-                    return Err(unsupported(format!(
-                        "unsupported environment '{environment}'"
-                    )));
-                }
-                if environment == "equation" {
-                    let (body, _) = tail
-                        .split_once(r"\end{equation}")
-                        .ok_or_else(|| unsupported("unclosed equation"))?;
-                    if !body.contains(r"\label{") {
-                        return Err(unsupported("every numbered equation requires a label"));
-                    }
-                }
-                rest = tail;
+                validate_environment(environment, tail)?;
+                Ok(tail)
             }
             "bibliographystyle" => {
                 let (style, tail) = group(rest)?;
-                if !matches!(style, "plain" | "unsrt" | "abbrv" | "alpha") {
-                    return Err(unsupported(
-                        "supported BibTeX styles are plain, unsrt, abbrv and alpha",
-                    ));
-                }
-                bibliography_style = style.into();
-                rest = tail;
+                self.style = parse_style(style)?;
+                Ok(tail)
             }
-            "bibliography" => {
-                let (name, tail) = group(rest)?;
-                if bibliography.replace(name).is_some() {
-                    return Err(unsupported("only one bibliography is supported"));
-                }
-                rest = tail;
-            }
-            _ => {}
+            "bibliography" => self.declare(rest),
+            _ => Ok(rest),
         }
     }
-    Ok(SourceDetails {
-        bibliography: bibliography.map(str::to_owned),
-        bibliography_style,
-        date,
-        document_class,
-        macros,
-        tikz_libraries,
-    })
+
+    fn declare(&mut self, rest: &'a str) -> Result<&'a str, Error> {
+        let (name, tail) = group(rest)?;
+        if self.name.replace(name).is_some() {
+            return Err(unsupported("only one bibliography is supported"));
+        }
+        Ok(tail)
+    }
+}
+
+fn validate_environment(environment: &str, tail: &str) -> Result<(), Error> {
+    const SUPPORTED: &[&str] = &[
+        "document",
+        "abstract",
+        "equation",
+        "equation*",
+        "align*",
+        "aligned",
+        "bmatrix",
+        "pmatrix",
+        "matrix",
+        "cases",
+        "table",
+        "tabular",
+        "itemize",
+        "enumerate",
+        "quote",
+        "figure",
+        "tikzpicture",
+        "scope",
+    ];
+    if !SUPPORTED.contains(&environment) {
+        return Err(unsupported(format!(
+            "unsupported environment '{environment}'"
+        )));
+    }
+    if environment == "equation" {
+        validate_numbered_equation(tail)?;
+    }
+    Ok(())
+}
+
+fn validate_numbered_equation(tail: &str) -> Result<(), Error> {
+    let (body, _) = tail
+        .split_once(r"\end{equation}")
+        .ok_or_else(|| unsupported("unclosed equation"))?;
+    if !body.contains(r"\label{") {
+        return Err(unsupported("every numbered equation requires a label"));
+    }
+    Ok(())
+}
+
+fn parse_style(style: &str) -> Result<String, Error> {
+    if ["plain", "unsrt", "abbrv", "alpha"].contains(&style) {
+        Ok(style.into())
+    } else {
+        Err(unsupported(
+            "supported BibTeX styles are plain, unsrt, abbrv and alpha",
+        ))
+    }
 }
 
 fn command(input: &str) -> Result<(&str, &str), Error> {

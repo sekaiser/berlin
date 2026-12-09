@@ -14,12 +14,9 @@ pub(crate) struct Theme {
 
 impl Theme {
     pub(super) fn project_only(project_root: &Path) -> Result<Self, Error> {
-        let mut files = BTreeMap::new();
-        for directory in ["pages", "styles", "static"] {
-            collect_layer(project_root, &project_root.join(directory), &mut files)?;
-        }
-        Ok(Self { files })
+        Self::from_layers([project_root])
     }
+
     pub(super) fn snapshot(&self) -> Result<ThemeSnapshot, Error> {
         Ok(ThemeSnapshot {
             files: self
@@ -32,14 +29,18 @@ impl Theme {
     }
     pub fn load(project_root: &Path, selected: &Path) -> Result<Self, Error> {
         let root = theme_root(project_root, selected)?;
+        Self::from_layers([
+            root.join("defaults").as_path(),
+            root.join("shared").as_path(),
+            project_root,
+        ])
+    }
+
+    fn from_layers<'a>(layers: impl IntoIterator<Item = &'a Path>) -> Result<Self, Error> {
         let mut files = BTreeMap::new();
-        for layer in [
-            root.join("defaults"),
-            root.join("shared"),
-            project_root.to_owned(),
-        ] {
+        for layer in layers {
             for directory in ["pages", "styles", "static"] {
-                collect_layer(&layer, &layer.join(directory), &mut files)?;
+                collect_layer(layer, &layer.join(directory), &mut files)?;
             }
         }
         Ok(Self { files })
@@ -162,6 +163,20 @@ impl ThemeSnapshot {
         }
         bail!("missing required component CSS entry '{entry}'")
     }
+}
+
+fn collect_children(
+    root: &Path,
+    path: &Path,
+    files: &mut BTreeMap<PathBuf, PathBuf>,
+) -> Result<(), Error> {
+    for entry in fs::read_dir(path)? {
+        let path = entry?.path();
+        if path.file_name().and_then(|name| name.to_str()) != Some(".DS_Store") {
+            collect_layer(root, &path, files)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,12 +359,7 @@ fn collect_layer(
         );
     }
     if metadata.is_dir() {
-        for entry in fs::read_dir(path)? {
-            let path = entry?.path();
-            if path.file_name().and_then(|name| name.to_str()) != Some(".DS_Store") {
-                collect_layer(root, &path, files)?;
-            }
-        }
+        collect_children(root, path, files)?;
     } else if metadata.is_file() {
         files.insert(path.strip_prefix(root)?.to_owned(), path.to_owned());
     } else {

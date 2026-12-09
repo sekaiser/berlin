@@ -207,7 +207,7 @@ fn fixture() -> (SiteAssembly, PublicationSite, SiteHtmlOptions) {
             repo_id: "R_123".into(),
             category: "Articles".into(),
             category_id: "D_123".into(),
-            theme: None,
+            theme: Some("https://example.test/discussion.css".into()),
         }),
         ..Default::default()
     };

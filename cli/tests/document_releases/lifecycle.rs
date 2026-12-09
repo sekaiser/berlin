@@ -334,3 +334,67 @@ fn imported_bytes_have_no_invented_document_inventory_and_bad_bundles_prevent_pa
     );
     assert_eq!(state(root.path(), &["status"]), old);
 }
+
+#[cfg(unix)]
+#[test]
+fn refresh_observes_the_exact_published_commit_using_read_only_adapter_commands() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = fixture();
+    let root = root.path();
+    let id = release(root);
+    let commit = "120ab".repeat(8);
+    let records = root.join(".berlin/publications");
+    fs::create_dir(&records).unwrap();
+    fs::write(
+        records.join(format!("{id}.json")),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "release": id,
+            "commit": { "sha": commit, "parent": null },
+            "status": "uploaded",
+            "updated_at_unix_seconds": 1,
+            "live_observed_at_unix_seconds": null
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bin = root.join("no-external-tools");
+    fs::create_dir(&bin).unwrap();
+    let install = |tool, script| {
+        let path = bin.join(tool);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    install(
+        "git",
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  *' ls-remote --refs https://github.com/owner/site.git refs/heads/gh-pages') printf '{commit}\trefs/heads/gh-pages\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        ),
+    );
+    install(
+        "gh",
+        format!(
+            r#"#!/bin/sh
+[ "$1" = api ] && [ "$5" = GET ] || exit 1
+for resource; do :; done
+case "$resource" in
+  repos/owner/site) printf '%s' '{{"default_branch":"main"}}' ;;
+  repos/owner/site/pages) printf '%s' '{{"source":{{"branch":"gh-pages","path":"/"}},"html_url":"https://example.com","build_type":"legacy"}}' ;;
+  repos/owner/site/pages/builds/latest) printf '%s' '{{"status":"built","commit":"{commit}"}}' ;;
+  *) exit 1 ;;
+esac
+"#
+        ),
+    );
+    let observed: Value =
+        serde_json::from_str(&success(run(root, &["publication", &id, "--refresh"]))).unwrap();
+    assert_eq!(observed["status"], "live");
+    assert_eq!(observed["commit"]["sha"], commit);
+    assert!(observed["live_observed_at_unix_seconds"].as_u64().unwrap() > 0);
+}

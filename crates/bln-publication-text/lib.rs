@@ -29,48 +29,7 @@ pub fn render(
     config: &TextConfig,
 ) -> Result<TextPublication> {
     registry.validate_channel(assembly.spec(), Channel::Text, assembly.catalog().limits())?;
-    let mut output = BoundedWriter::new(assembly.catalog().limits().output_bytes);
-    write!(output, "{}\n\n", assembly.spec().metadata.title).map_err(write_error)?;
-    if let Some(description) = &assembly.spec().metadata.description {
-        write!(output, "{description}\n\n").map_err(write_error)?;
-    }
-    let mut descriptions = HashMap::new();
-    for placement in assembly
-        .placements()
-        .iter()
-        .filter(|p| p.occurrence.component.to_string() == "berlin.featured_work@1")
-    {
-        for reference in &placement.sources {
-            if descriptions.contains_key(reference.id.as_str()) {
-                continue;
-            }
-            let resource = assembly.catalog().resolve_resource(reference)?;
-            if let ResourceHandle::Local(entry) = resource.handle()
-                && let Some(description) = &entry.document().metadata.description
-            {
-                if description.len() > assembly.catalog().limits().string_bytes {
-                    return Err(failure(
-                        Code::ResourceLimit,
-                        "source description exceeds string budget",
-                    ));
-                }
-                let source = markdown::Source::in_memory(description);
-                let document = markdown::Parser::new()
-                    .parse(&source)
-                    .map_err(|e| failure(Code::InvalidSource, e.to_string()))?;
-                descriptions.insert(reference.id.as_str().to_owned(), document.blocks);
-            }
-        }
-    }
-    let mut session = Session {
-        assembly,
-        descriptions,
-        cursor: 0,
-    };
-    session.component(&assembly.spec().root, &mut output)?;
-    output.write_all(b"\n").map_err(write_error)?;
-    let text = String::from_utf8(output.into_bytes())
-        .map_err(|e| failure(Code::InvalidProperty, e.to_string()))?;
+    let text = render_content(assembly)?;
     let diagnostics = if config.profile == TextProfile::LinkedInDraft {
         berlin_document_linkedin::draft_diagnostics(&text, LINKEDIN_POST_CHARACTER_LIMIT)
     } else {
@@ -81,20 +40,85 @@ pub fn render(
         BTreeMap::new(),
         fingerprint("text-config/v1", &(config, assembly.catalog().options()))?,
     )?;
+    let character_count = text.chars().count();
     Ok(TextPublication {
         text,
         manifest: TextManifest {
             schema_version: 1,
             publication,
             profile: config.profile,
-            character_count: 0,
+            character_count,
             diagnostics,
         },
     })
-    .map(|mut result| {
-        result.manifest.character_count = result.text.chars().count();
-        result
-    })
+}
+
+fn render_content(assembly: &PublicationAssembly) -> Result<String> {
+    let mut output = BoundedWriter::new(assembly.catalog().limits().output_bytes);
+    write!(output, "{}\n\n", assembly.spec().metadata.title).map_err(write_error)?;
+    write_description(&mut output, assembly)?;
+    let descriptions = source_descriptions(assembly)?;
+    let mut session = Session {
+        assembly,
+        descriptions,
+        cursor: 0,
+    };
+    session.component(&assembly.spec().root, &mut output)?;
+    output.write_all(b"\n").map_err(write_error)?;
+    String::from_utf8(output.into_bytes())
+        .map_err(|e| failure(Code::InvalidProperty, e.to_string()))
+}
+
+fn write_description(output: &mut BoundedWriter, assembly: &PublicationAssembly) -> Result<()> {
+    if let Some(description) = &assembly.spec().metadata.description {
+        write!(output, "{description}\n\n").map_err(write_error)?;
+    }
+    Ok(())
+}
+
+fn source_descriptions(
+    assembly: &PublicationAssembly,
+) -> Result<HashMap<String, Vec<berlin_document::Block>>> {
+    let mut descriptions = HashMap::new();
+    for placement in assembly
+        .placements()
+        .iter()
+        .filter(|placement| placement.occurrence.component.to_string() == "berlin.featured_work@1")
+    {
+        for reference in &placement.sources {
+            let id = reference.id.as_str();
+            if !descriptions.contains_key(id)
+                && let Some(description) = resolve_description(assembly, reference)?
+            {
+                descriptions.insert(id.to_owned(), description);
+            }
+        }
+    }
+    Ok(descriptions)
+}
+
+fn resolve_description(
+    assembly: &PublicationAssembly,
+    reference: &ResourceRef,
+) -> Result<Option<Vec<berlin_document::Block>>> {
+    let resource = assembly.catalog().resolve_resource(reference)?;
+    let ResourceHandle::Local(entry) = resource.handle() else {
+        return Ok(None);
+    };
+    let Some(description) = &entry.document().metadata.description else {
+        return Ok(None);
+    };
+    if description.len() > assembly.catalog().limits().string_bytes {
+        return Err(failure(
+            Code::ResourceLimit,
+            "source description exceeds string budget",
+        ));
+    }
+    let source = markdown::Source::in_memory(description);
+    let document = markdown::Parser::new()
+        .parse(&source)
+        .map_err(|error| failure(Code::InvalidSource, error.to_string()))?;
+    Ok(Some(document.blocks))
 }
 
 struct Session<'a> {

@@ -27,34 +27,49 @@ pub fn excerpt_context(
         destinations.insert(format!("#{anchor}"), destination.clone());
         destinations.insert(format!("{}#{anchor}", excerpt.original_url), destination);
     }
-    walk_blocks(excerpt.blocks(), &mut |block| {
-        if let berlin_document::Block::Figure(figure) = block {
-            destinations.insert(
-                figure.source.clone(),
-                excerpt.resolve_url(&figure.source)?.to_string(),
-            );
-        }
-        visit_block_inlines(block, &mut |inline| {
-            let source = match inline {
-                berlin_document::Inline::Image { source, .. } => Some(source),
-                berlin_document::Inline::Link { destination, .. }
-                    if !destination.starts_with('#')
-                        && !destination.starts_with("mailto:")
-                        && !destination.starts_with("tel:") =>
-                {
-                    Some(destination)
-                }
-                _ => None,
-            };
-            if let Some(source) = source {
-                destinations.insert(source.clone(), excerpt.resolve_url(source)?.to_string());
-            }
-            Ok(())
-        })
+    visit_resource_urls(excerpt.blocks(), FragmentLinks::Preserve, &mut |source| {
+        destinations.insert(source.to_owned(), excerpt.resolve_url(source)?.to_string());
+        Ok(())
     })?;
     Ok(FragmentContext {
         namespace: occurrence.0.clone(),
         destinations,
         heading_offset,
     })
+}
+
+#[derive(Clone, Copy)]
+enum FragmentLinks {
+    Preserve,
+    Resolve,
+}
+
+fn visit_resource_urls(
+    blocks: &[berlin_document::Block],
+    fragments: FragmentLinks,
+    visitor: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    walk_blocks(blocks, &mut |block| {
+        if let berlin_document::Block::Figure(figure) = block {
+            visitor(&figure.source)?;
+        }
+        visit_block_inlines(block, &mut |inline| {
+            resource_url(inline, fragments).map_or(Ok(()), &mut *visitor)
+        })
+    })
+}
+
+fn resource_url(inline: &berlin_document::Inline, fragments: FragmentLinks) -> Option<&str> {
+    use berlin_document::Inline;
+    match inline {
+        Inline::Image { source, .. } => Some(source),
+        Inline::Link { destination, .. }
+            if (matches!(fragments, FragmentLinks::Resolve) || !destination.starts_with('#'))
+                && !destination.starts_with("mailto:")
+                && !destination.starts_with("tel:") =>
+        {
+            Some(destination)
+        }
+        _ => None,
+    }
 }

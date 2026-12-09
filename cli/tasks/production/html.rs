@@ -34,106 +34,141 @@ impl Page {
     }
 
     fn inspect(&mut self, element: &Element<'_, '_>) -> Result<(), Error> {
-        if let Some(id) = attribute(element, "id") {
-            self.ids.insert(id);
+        self.ids.extend(attribute(element, "id"));
+        let tag = element.tag_name();
+        if tag == "a" {
+            self.ids.extend(attribute(element, "name"));
         }
-        if let Some(id) = attribute(element, "name")
-            && element.tag_name() == "a"
-        {
-            self.ids.insert(id);
-        }
-        match element.tag_name().as_str() {
+        match tag.as_str() {
             "base" if element.has_attribute("href") => {
                 bail!("HTML base overrides are not supported by production preparation")
             }
-            "link"
-                if attribute(element, "rel").is_some_and(|rel| {
-                    rel.split_ascii_whitespace()
-                        .any(|value| value.eq_ignore_ascii_case("canonical"))
-                }) =>
-            {
-                if self.canonical.is_some() {
-                    bail!("Duplicate canonical URL");
+            "link" if is_canonical(element) => self.set_canonical(attribute(element, "href")),
+            "meta" => self.inspect_meta(element),
+            _ => Ok(()),
+        }
+    }
+
+    fn set_canonical(&mut self, value: Option<String>) -> Result<(), Error> {
+        set_once(&mut self.canonical, value, "Duplicate canonical URL")
+    }
+
+    fn inspect_meta(&mut self, element: &Element<'_, '_>) -> Result<(), Error> {
+        let content = attribute(element, "content");
+        self.inspect_meta_role(attribute(element, "name").as_deref(), content.as_deref())?;
+        if attribute(element, "http-equiv")
+            .is_some_and(|value| value.eq_ignore_ascii_case("refresh"))
+        {
+            set_once(&mut self.refresh, content, "Duplicate refresh destination")?;
+        }
+        Ok(())
+    }
+
+    fn inspect_meta_role(
+        &mut self,
+        name: Option<&str>,
+        content: Option<&str>,
+    ) -> Result<(), Error> {
+        match name {
+            Some("berlin-page-role") => {
+                if self.utility || content != Some("utility") {
+                    bail!("Invalid or duplicate page role");
                 }
-                self.canonical = attribute(element, "href");
+                self.utility = true;
             }
-            "meta" => {
-                let content = attribute(element, "content");
-                match attribute(element, "name").as_deref() {
-                    Some("berlin-page-role") => {
-                        if self.utility || content.as_deref() != Some("utility") {
-                            bail!("Invalid or duplicate page role");
-                        }
-                        self.utility = true;
-                    }
-                    Some("berlin-redirect") => {
-                        if self.redirect.is_some() {
-                            bail!("Duplicate redirect marker");
-                        }
-                        self.redirect = content.clone();
-                    }
-                    Some("robots") => {
-                        self.noindex |= content.as_ref().is_some_and(|value| {
-                            value
-                                .to_ascii_lowercase()
-                                .split([',', ' '])
-                                .any(|word| word == "noindex")
-                        })
-                    }
-                    _ => {}
-                }
-                if attribute(element, "http-equiv")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("refresh"))
-                {
-                    if self.refresh.is_some() {
-                        bail!("Duplicate refresh destination");
-                    }
-                    self.refresh = content;
-                }
+            Some("berlin-redirect") => {
+                set_once(
+                    &mut self.redirect,
+                    content.map(str::to_owned),
+                    "Duplicate redirect marker",
+                )?;
             }
+            Some("robots") => self.noindex |= content.is_some_and(robots_noindex),
             _ => {}
         }
         Ok(())
     }
 }
 
+fn set_once(
+    field: &mut Option<String>,
+    value: Option<String>,
+    duplicate: &str,
+) -> Result<(), Error> {
+    if field.is_some() {
+        bail!("{duplicate}");
+    }
+    *field = value;
+    Ok(())
+}
+
+fn is_canonical(element: &Element<'_, '_>) -> bool {
+    attribute(element, "rel").is_some_and(|rel| {
+        rel.split_ascii_whitespace()
+            .any(|value| value.eq_ignore_ascii_case("canonical"))
+    })
+}
+
+fn robots_noindex(content: &str) -> bool {
+    content
+        .to_ascii_lowercase()
+        .split([',', ' '])
+        .any(|word| word == "noindex")
+}
+
 impl ProductionSite<'_> {
     pub(super) fn validate_pages(&self) -> Result<(), Error> {
         for (name, page) in &self.pages {
-            if page.utility && (!page.noindex || page.redirect.is_some() || name == "index.html") {
-                bail!("Utility pages must be explicit noindex pages without redirects");
-            }
-            if let Some(target) = &page.redirect {
-                if !generated_page_path(name)
-                    || !generated_page_path(target)
-                    || name == target
-                    || !self.pages.contains_key(target)
-                {
-                    bail!("Invalid redirect in {name}: {target}");
-                }
-                if self.pages[target].redirect.is_some() {
-                    bail!("Redirect chain or cycle in {name}");
-                }
-                let refresh = page
-                    .refresh
-                    .as_deref()
-                    .and_then(|value| value.strip_prefix("0;url="))
-                    .with_context(|| format!("Wrong redirect destination in {name}"))?;
-                if self.page_url(name)?.join(refresh)? != self.page_url(target)? {
-                    bail!("Wrong redirect destination in {name}");
-                }
-            } else if (page.noindex && !page.utility) || page.refresh.is_some() {
-                bail!("Preview-only markup or unmarked redirect in {name}");
-            }
-            let canonical = page
-                .canonical
-                .as_deref()
-                .with_context(|| format!("Missing canonical URL in {name}"))?;
-            let expected = self.page_url(page.redirect.as_deref().unwrap_or(name))?;
-            // Canonicals must be absolute and exact; authored body links may be relative.
-            if canonical != expected.as_str() {
-                bail!("Wrong canonical URL in {name}: {canonical}");
-            }
+            self.validate_page_role(name, page)?;
+            self.validate_canonical(name, page)?;
+        }
+        Ok(())
+    }
+
+    fn validate_page_role(&self, name: &str, page: &Page) -> Result<(), Error> {
+        validate_utility(name, page)?;
+        if let Some(target) = &page.redirect {
+            self.validate_redirect(name, target, page)?;
+        } else if (page.noindex && !page.utility) || page.refresh.is_some() {
+            bail!("Preview-only markup or unmarked redirect in {name}");
+        }
+        Ok(())
+    }
+
+    fn validate_redirect(&self, name: &str, target: &str, page: &Page) -> Result<(), Error> {
+        let destination = self.redirect_target(name, target)?;
+        if destination.redirect.is_some() {
+            bail!("Redirect chain or cycle in {name}");
+        }
+        let refresh = page
+            .refresh
+            .as_deref()
+            .and_then(|value| value.strip_prefix("0;url="))
+            .with_context(|| format!("Wrong redirect destination in {name}"))?;
+        if self.page_url(name)?.join(refresh)? != self.page_url(target)? {
+            bail!("Wrong redirect destination in {name}");
+        }
+        Ok(())
+    }
+
+    fn redirect_target(&self, name: &str, target: &str) -> Result<&Page, Error> {
+        if !generated_page_path(name) || !generated_page_path(target) || name == target {
+            bail!("Invalid redirect in {name}: {target}");
+        }
+        self.pages
+            .get(target)
+            .with_context(|| format!("Invalid redirect in {name}: {target}"))
+    }
+
+    fn validate_canonical(&self, name: &str, page: &Page) -> Result<(), Error> {
+        let canonical = page
+            .canonical
+            .as_deref()
+            .with_context(|| format!("Missing canonical URL in {name}"))?;
+        let expected = self.page_url(page.redirect.as_deref().unwrap_or(name))?;
+        // Canonicals must be absolute and exact. Authored body links may be relative.
+        if canonical != expected.as_str() {
+            bail!("Wrong canonical URL in {name}: {canonical}");
         }
         Ok(())
     }
@@ -166,6 +201,13 @@ impl ProductionSite<'_> {
         )
         .with_context(|| format!("Unable to prepare HTML {name}"))
     }
+}
+
+fn validate_utility(name: &str, page: &Page) -> Result<(), Error> {
+    if page.utility && (!page.noindex || page.redirect.is_some() || name == "index.html") {
+        bail!("Utility pages must be explicit noindex pages without redirects");
+    }
+    Ok(())
 }
 
 fn attribute(element: &Element<'_, '_>, name: &str) -> Option<String> {

@@ -6,43 +6,47 @@ impl Importer<'_> {
     pub(super) fn table(&mut self, value: &Value) -> Result<Vec<Block>, Error> {
         let [attr, caption, columns, head, bodies, foot] = parts(value)?;
         empty_attr(attr)?;
-        let mut alignments = Vec::new();
-        for column in array(columns)? {
-            let [align, width] = parts(column)?;
-            if tag(width)? != "ColWidthDefault" {
-                return Err(unsupported("fixed-width table columns"));
-            }
-            alignments.push(match tag(align)? {
-                "AlignDefault" => TableAlignment::None,
-                "AlignLeft" => TableAlignment::Left,
-                "AlignRight" => TableAlignment::Right,
-                "AlignCenter" => TableAlignment::Center,
-                other => return Err(unsupported(format!("table alignment '{other}'"))),
-            });
-        }
+        let alignments = array(columns)?
+            .iter()
+            .map(column_alignment)
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows = self.rows_with_header(head, bodies, alignments.len())?;
+        validate_footer(foot)?;
+        let mut blocks = self.table_caption(caption)?;
+        blocks.push(Block::Table(Table { alignments, rows }));
+        Ok(blocks)
+    }
+
+    fn rows_with_header(
+        &mut self,
+        head: &Value,
+        bodies: &Value,
+        columns: usize,
+    ) -> Result<Vec<TableRow>, Error> {
         let [head_attr, head_rows] = parts(head)?;
         empty_attr(head_attr)?;
-        let mut rows = self.table_rows(array(head_rows)?, true, alignments.len())?;
+        let mut rows = self.table_rows(array(head_rows)?, true, columns)?;
         for body in array(bodies)? {
-            let [attr, row_headers, intermediate_head, body_rows] = parts(body)?;
-            empty_attr(attr)?;
-            if row_headers.as_u64() != Some(0) || !array(intermediate_head)?.is_empty() {
-                return Err(unsupported("table row headers or intermediate headers"));
-            }
-            rows.extend(self.table_rows(array(body_rows)?, false, alignments.len())?);
+            rows.extend(self.body_rows(body, columns)?);
         }
-        let [foot_attr, foot_rows] = parts(foot)?;
-        empty_attr(foot_attr)?;
-        if !array(foot_rows)?.is_empty() {
-            return Err(unsupported("table foot rows"));
+        Ok(rows)
+    }
+
+    fn body_rows(&mut self, body: &Value, columns: usize) -> Result<Vec<TableRow>, Error> {
+        let [attr, row_headers, intermediate_head, body_rows] = parts(body)?;
+        empty_attr(attr)?;
+        if row_headers.as_u64() != Some(0) || !array(intermediate_head)?.is_empty() {
+            return Err(unsupported("table row headers or intermediate headers"));
         }
+        self.table_rows(array(body_rows)?, false, columns)
+    }
+
+    fn table_caption(&mut self, caption: &Value) -> Result<Vec<Block>, Error> {
         let [short_caption, caption] = parts(caption)?;
         if !short_caption.is_null() {
             return Err(unsupported("short table captions"));
         }
-        let mut blocks = self.blocks(array(caption)?)?;
-        blocks.push(Block::Table(Table { alignments, rows }));
-        Ok(blocks)
+        self.blocks(array(caption)?)
     }
 
     fn table_rows(
@@ -80,4 +84,32 @@ impl Importer<'_> {
             })
             .collect()
     }
+}
+
+fn column_alignment(column: &Value) -> Result<TableAlignment, Error> {
+    let [align, width] = parts(column)?;
+    if tag(width)? != "ColWidthDefault" {
+        return Err(unsupported("fixed-width table columns"));
+    }
+    const ALIGNMENTS: &[(&str, TableAlignment)] = &[
+        ("AlignDefault", TableAlignment::None),
+        ("AlignLeft", TableAlignment::Left),
+        ("AlignRight", TableAlignment::Right),
+        ("AlignCenter", TableAlignment::Center),
+    ];
+    let name = tag(align)?;
+    ALIGNMENTS
+        .iter()
+        .find(|(tag, _)| *tag == name)
+        .map(|(_, alignment)| *alignment)
+        .ok_or_else(|| unsupported(format!("table alignment '{name}'")))
+}
+
+fn validate_footer(foot: &Value) -> Result<(), Error> {
+    let [foot_attr, foot_rows] = parts(foot)?;
+    empty_attr(foot_attr)?;
+    if !array(foot_rows)?.is_empty() {
+        return Err(unsupported("table foot rows"));
+    }
+    Ok(())
 }

@@ -1,155 +1,115 @@
-use clap::{Arg, ArgMatches, Command};
+use clap::{ArgMatches, Command, FromArgMatches, Subcommand};
 use std::path::PathBuf;
-#[derive(Clone, Debug, Eq, PartialEq)]
+
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum Action {
-    Migrate,
+    /// Inspect backend and verify database integrity
+    #[command(display_order = 2)]
     Status,
-    Backup(PathBuf),
-    Restore(PathBuf),
-    Builds {
-        pipeline: Option<String>,
-        limit: usize,
-    },
-    Build(i64),
-    ReleaseAttempts {
-        pipeline: Option<String>,
-        limit: usize,
-    },
-    ReleaseAttempt(i64),
+    #[command(flatten)]
+    Change(Change),
+    #[command(flatten)]
+    Query(Query),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum Change {
+    /// Validate and import JSON history; activate SQLite without deleting originals
+    #[command(display_order = 1)]
+    Migrate,
+    /// Verify and index sealed bundles; no remote I/O
+    #[command(display_order = 7)]
     IndexReleases,
-    Documents {
-        limit: usize,
+    /// Create a consistent database snapshot; destination must not exist
+    #[command(display_order = 12)]
+    Backup {
+        #[arg(value_name = "path")]
+        path: PathBuf,
     },
-    Document {
-        id: String,
-        limit: usize,
+    /// Restore a validated snapshot into a project without a database
+    #[command(display_order = 13)]
+    Restore {
+        #[arg(value_name = "path")]
+        path: PathBuf,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum Query {
+    /// List captured release preparations, newest first
+    #[command(display_order = 3)]
+    ReleaseAttempts {
+        #[arg(long, value_name = "pipeline")]
+        pipeline: Option<String>,
+        #[arg(long, value_name = "limit", default_value_t = 20, value_parser = history_limit())]
+        limit: u16,
+    },
+    /// Inspect captured inputs and a sealed-release association
+    #[command(display_order = 4)]
+    ReleaseAttempt {
+        #[arg(value_name = "id", value_parser = positive_id())]
+        id: i64,
+    },
+    /// Inspect registered metric definitions; no collection
+    #[command(display_order = 5)]
     MetricDefinitions {
-        limit: usize,
+        #[arg(long, value_name = "limit", default_value_t = 20, value_parser = history_limit())]
+        limit: u16,
     },
+    /// Inspect recorded metric observations; no collection or imports
+    #[command(display_order = 6)]
     Metrics {
+        #[arg(long, value_name = "document")]
         document: Option<String>,
-        limit: usize,
+        #[arg(long, value_name = "limit", default_value_t = 20, value_parser = history_limit())]
+        limit: u16,
+    },
+    /// List document identities observed in sealed releases
+    #[command(display_order = 8)]
+    Documents {
+        #[arg(long, value_name = "limit", default_value_t = 20, value_parser = history_limit())]
+        limit: u16,
+    },
+    /// Inspect a document's sealed revisions and recorded publications
+    #[command(display_order = 9)]
+    Document {
+        #[arg(value_name = "id")]
+        id: String,
+        #[arg(long, value_name = "limit", default_value_t = 20, value_parser = history_limit())]
+        limit: u16,
+    },
+    /// List recent build attempts, newest first
+    #[command(display_order = 10)]
+    Builds {
+        #[arg(long, value_name = "pipeline")]
+        pipeline: Option<String>,
+        #[arg(long, value_name = "limit", default_value_t = 20, value_parser = history_limit())]
+        limit: u16,
+    },
+    /// Inspect a build receipt and observed catalog
+    #[command(display_order = 11)]
+    Build {
+        #[arg(value_name = "id", value_parser = positive_id())]
+        id: i64,
     },
 }
+
 pub(super) fn command() -> Command {
-    Command::new("state")
-        .about("Manage the local SQLite lifecycle store; no remote I/O")
-        .subcommand_required(true)
-        .subcommand(
-            Command::new("migrate").about(
-                "Validate and import JSON history; activate SQLite without deleting originals",
-            ),
-        )
-        .subcommand(Command::new("status").about("Inspect backend and verify database integrity"))
-        .subcommand(
-            Command::new("release-attempts")
-                .about("List captured release preparations, newest first")
-                .arg(Arg::new("pipeline").long("pipeline"))
-                .arg(history_limit()),
-        )
-        .subcommand(
-            Command::new("release-attempt")
-                .about("Inspect captured inputs and a sealed-release association")
-                .arg(
-                    Arg::new("id")
-                        .required(true)
-                        .value_parser(clap::value_parser!(i64).range(1..)),
-                ),
-        )
-        .subcommand(
-            Command::new("metric-definitions")
-                .about("Inspect registered metric definitions; no collection")
-                .arg(history_limit()),
-        )
-        .subcommand(
-            Command::new("metrics")
-                .about("Inspect recorded metric observations; no collection or imports")
-                .arg(Arg::new("document").long("document"))
-                .arg(history_limit()),
-        )
-        .subcommand(
-            Command::new("index-releases").about("Verify and index sealed bundles; no remote I/O"),
-        )
-        .subcommand(
-            Command::new("documents")
-                .about("List document identities observed in sealed releases")
-                .arg(history_limit()),
-        )
-        .subcommand(
-            Command::new("document")
-                .about("Inspect a document's sealed revisions and recorded publications")
-                .arg(Arg::new("id").required(true))
-                .arg(history_limit()),
-        )
-        .subcommand(
-            Command::new("builds")
-                .about("List recent build attempts, newest first")
-                .arg(Arg::new("pipeline").long("pipeline"))
-                .arg(
-                    Arg::new("limit")
-                        .long("limit")
-                        .default_value("20")
-                        .value_parser(clap::value_parser!(u16).range(1..=1000)),
-                ),
-        )
-        .subcommand(
-            Command::new("build")
-                .about("Inspect a build receipt and observed catalog")
-                .arg(
-                    Arg::new("id")
-                        .required(true)
-                        .value_parser(clap::value_parser!(i64).range(1..)),
-                ),
-        )
-        .subcommand(
-            Command::new("backup")
-                .about("Create a consistent database snapshot; destination must not exist")
-                .arg(Arg::new("path").required(true)),
-        )
-        .subcommand(
-            Command::new("restore")
-                .about("Restore a validated snapshot into a project without a database")
-                .arg(Arg::new("path").required(true)),
-        )
+    Action::augment_subcommands(
+        Command::new("state")
+            .about("Manage the local SQLite lifecycle store; no remote I/O")
+            .subcommand_required(true),
+    )
 }
-fn history_limit() -> Arg {
-    Arg::new("limit")
-        .long("limit")
-        .default_value("20")
-        .value_parser(clap::value_parser!(u16).range(1..=1000))
+
+fn history_limit() -> clap::builder::RangedI64ValueParser<u16> {
+    clap::value_parser!(u16).range(1..=1000)
 }
+
+fn positive_id() -> clap::builder::RangedI64ValueParser<i64> {
+    clap::value_parser!(i64).range(1..)
+}
+
 pub(super) fn parse(args: &ArgMatches) -> Action {
-    match args.subcommand().unwrap() {
-        ("migrate", _) => Action::Migrate,
-        ("status", _) => Action::Status,
-        ("release-attempts", a) => Action::ReleaseAttempts {
-            pipeline: a.get_one::<String>("pipeline").cloned(),
-            limit: *a.get_one::<u16>("limit").unwrap() as usize,
-        },
-        ("release-attempt", a) => Action::ReleaseAttempt(*a.get_one::<i64>("id").unwrap()),
-        ("metric-definitions", a) => Action::MetricDefinitions {
-            limit: *a.get_one::<u16>("limit").unwrap() as usize,
-        },
-        ("metrics", a) => Action::Metrics {
-            document: a.get_one::<String>("document").cloned(),
-            limit: *a.get_one::<u16>("limit").unwrap() as usize,
-        },
-        ("index-releases", _) => Action::IndexReleases,
-        ("documents", a) => Action::Documents {
-            limit: *a.get_one::<u16>("limit").unwrap() as usize,
-        },
-        ("document", a) => Action::Document {
-            id: a.get_one::<String>("id").unwrap().clone(),
-            limit: *a.get_one::<u16>("limit").unwrap() as usize,
-        },
-        ("builds", a) => Action::Builds {
-            pipeline: a.get_one::<String>("pipeline").cloned(),
-            limit: *a.get_one::<u16>("limit").unwrap() as usize,
-        },
-        ("build", a) => Action::Build(*a.get_one::<i64>("id").unwrap()),
-        ("backup", a) => Action::Backup(a.get_one::<String>("path").unwrap().into()),
-        ("restore", a) => Action::Restore(a.get_one::<String>("path").unwrap().into()),
-        _ => unreachable!(),
-    }
+    Action::from_arg_matches(args).expect("state arguments have been validated by Clap")
 }

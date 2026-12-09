@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Error, bail};
 use berlin_content::AuthoringReport;
-use berlin_core::{NodeId, Operation, PipelineLoader, PipelinePlan};
+use berlin_core::{NodeId, Operation, PipelineLoader, PipelineNode, PipelinePlan};
 
 use super::{ExecutionOptions, RuntimeArtifact, executor::NodeExecutor};
 use crate::project::Project;
@@ -43,15 +43,16 @@ pub(crate) fn inspect(project: &Project, pipeline: &str) -> Result<Report, Error
         .load(pipeline)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     plan.validate()?;
-    let document_root = publication_documents(&plan)?;
-    let composed = plan.nodes().iter().any(|node| {
-        &node.id == document_root
-            && matches!(
-                node.operation,
-                Operation::RenderHtml { .. } | Operation::RenderText { .. }
-            )
-    });
-    let required = document_branch(&plan, document_root)?;
+    let required = document_branch(&plan, publication_documents(&plan)?)?;
+    inspect_branch(project, &program, &plan, &required)
+}
+
+fn inspect_branch(
+    project: &Project,
+    program: &berlin_pipeline_dsl::RhaiPipelineLoader,
+    plan: &PipelinePlan,
+    required: &HashSet<NodeId>,
+) -> Result<Report, Error> {
     let mut artifacts = HashMap::new();
     let mut diagnostics = Vec::new();
     let mut consumed_inputs = Vec::new();
@@ -64,75 +65,99 @@ pub(crate) fn inspect(project: &Project, pipeline: &str) -> Result<Report, Error
         .into_iter()
         .filter(|node| required.contains(&node.id))
     {
-        let artifact = NodeExecutor {
+        let executor = NodeExecutor {
             consumed_inputs: &mut consumed_inputs,
             project,
             artifacts: &artifacts,
-            program: &program,
+            program,
             options: ExecutionOptions {
                 dry_run: true,
                 ..ExecutionOptions::default()
             },
             output_root: project.root(),
             diagnostics: &mut diagnostics,
-        }
-        .execute(node)?;
-        let Some(artifact) = artifact else {
-            if matches!(
-                node.operation,
-                Operation::RenderHtml { .. } | Operation::RenderText { .. }
-            ) {
-                continue;
-            }
-            bail!("Document preparation did not produce an artifact");
         };
-        if matches!(&artifact,RuntimeArtifact::MarkdownSources(sources) if sources.is_empty())
-            || (composed
-                && matches!(&artifact,RuntimeArtifact::DataSources(sources) if sources.is_empty()))
+        let Some(artifact) = inspect_node(executor, node)? else {
+            continue;
+        };
+        artifacts.insert(node.id.clone(), artifact);
+        if let Some(report) = catalog_errors(project, artifacts.get(&node.id))? {
+            return Ok(Report::Authoring(report));
+        }
+    }
+    let composed = artifacts
+        .values()
+        .find_map(|artifact| match artifact {
+            RuntimeArtifact::Composed(composed) => Some(composed),
+            _ => None,
+        })
+        .context("publication branch did not produce composed content")?;
+    publication_report(project, composed, diagnostics)
+}
+
+fn inspect_node(
+    mut executor: NodeExecutor<'_>,
+    node: &PipelineNode,
+) -> Result<Option<RuntimeArtifact>, Error> {
+    let artifact = executor.execute(node)?;
+    match &artifact {
+        None if !matches!(
+            node.operation,
+            Operation::RenderHtml { .. } | Operation::RenderText { .. }
+        ) =>
         {
+            bail!("Document preparation did not produce an artifact");
+        }
+        Some(artifact) if artifact.has_empty_publication_input() => {
             bail!(
                 "Markdown source node '{}' matched no files; export Org first if this pipeline reads generated Markdown",
                 node.id
             );
         }
-        artifacts.insert(node.id.clone(), artifact);
-        if let Some(RuntimeArtifact::Catalog(catalog)) = artifacts.get(&node.id) {
-            let report = authoring_report(project, catalog)?;
-            if report.has_errors() {
-                return Ok(Report::Authoring(report));
-            }
-        }
+        _ => Ok(artifact),
     }
-    if let Some(RuntimeArtifact::Composed(composed)) = artifacts
-        .values()
-        .find(|artifact| matches!(artifact, RuntimeArtifact::Composed(_)))
-    {
-        let (publication, placements, sources, composition_fingerprint) = match composed {
-            berlin_publication::ComposedArtifact::Single(assembly) => (
-                assembly.spec().metadata.id.0.clone(),
-                assembly.placements().len(),
-                assembly.sources().len(),
-                assembly.composition_fingerprint().to_owned(),
-            ),
-            berlin_publication::ComposedArtifact::Site(assembly) => (
-                assembly.spec().id.0.clone(),
-                assembly.routes().len(),
-                assembly.catalog().len(),
-                assembly.composition_fingerprint().to_owned(),
-            ),
-        };
-        return Ok(Report::Publication {
-            kind: "publication",
-            schema_version: 2,
-            publication,
-            placements,
-            sources,
-            composition_fingerprint,
-            diagnostics,
-            authoring: Some(authoring_report(project, composed.catalog())?),
-        });
-    }
-    bail!("publication branch did not produce composed content")
+}
+
+fn catalog_errors(
+    project: &Project,
+    artifact: Option<&RuntimeArtifact>,
+) -> Result<Option<AuthoringReport>, Error> {
+    let Some(RuntimeArtifact::Catalog(catalog)) = artifact else {
+        return Ok(None);
+    };
+    let report = authoring_report(project, catalog)?;
+    Ok(report.has_errors().then_some(report))
+}
+
+fn publication_report(
+    project: &Project,
+    composed: &berlin_publication::ComposedArtifact,
+    diagnostics: Vec<super::receipt::Diagnostic>,
+) -> Result<Report, Error> {
+    let (publication, placements, sources, composition_fingerprint) = match composed {
+        berlin_publication::ComposedArtifact::Single(assembly) => (
+            assembly.spec().metadata.id.0.clone(),
+            assembly.placements().len(),
+            assembly.sources().len(),
+            assembly.composition_fingerprint().to_owned(),
+        ),
+        berlin_publication::ComposedArtifact::Site(assembly) => (
+            assembly.spec().id.0.clone(),
+            assembly.routes().len(),
+            assembly.catalog().len(),
+            assembly.composition_fingerprint().to_owned(),
+        ),
+    };
+    Ok(Report::Publication {
+        kind: "publication",
+        schema_version: 2,
+        publication,
+        placements,
+        sources,
+        composition_fingerprint,
+        diagnostics,
+        authoring: Some(authoring_report(project, composed.catalog())?),
+    })
 }
 
 fn authoring_report(

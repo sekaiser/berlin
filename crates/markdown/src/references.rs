@@ -3,7 +3,10 @@ use crate::{Error, front_matter::FrontMatter};
 use berlin_document::{Block, ComponentId, Document, Equation, Inline};
 use comrak::nodes::{AstNode, NodeValue};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,34 +24,33 @@ pub(super) struct References {
 }
 
 pub(super) fn expression(tex: &str) -> Result<(Option<String>, String), String> {
-    let mut label = None;
-    let mut cleaned = tex.to_owned();
-    let mut replacements = Vec::new();
-    for (start, end, name, args) in commands(tex)? {
-        if name != "label" {
-            continue;
-        }
-        if label.replace(args.clone()).is_some() {
-            return Err("an equation must have at most one label".into());
-        }
-        identifier(&args)?;
-        replacements.push(start..end);
+    let mut labels = commands(tex)?
+        .into_iter()
+        .filter(|command| command.kind == CommandKind::Label);
+    let Some(label) = labels.next() else {
+        return Ok((None, tex.into()));
+    };
+    if labels.next().is_some() {
+        return Err("an equation must have at most one label".into());
     }
-    for range in replacements.into_iter().rev() {
-        cleaned.replace_range(range, "");
+    let mut source = tex.to_owned();
+    source.replace_range(label.span, "");
+    if let Some(body) = equation_body(&source) {
+        source = body.to_owned();
     }
-    if label.is_some() {
-        let trimmed = cleaned.trim();
-        for env in ["equation", "equation*"] {
-            if let Some(body) = trimmed
-                .strip_prefix(&format!("\\begin{{{env}}}"))
-                .and_then(|body| body.strip_suffix(&format!("\\end{{{env}}}")))
-            {
-                return Ok((label, body.trim().into()));
-            }
-        }
-    }
-    Ok((label, cleaned))
+    Ok((Some(label.arguments.into()), source))
+}
+
+fn equation_body(source: &str) -> Option<&str> {
+    let trimmed = source.trim();
+    ["equation", "equation*"]
+        .into_iter()
+        .find_map(|environment| {
+            trimmed
+                .strip_prefix(&format!("\\begin{{{environment}}}"))
+                .and_then(|body| body.strip_suffix(&format!("\\end{{{environment}}}")))
+                .map(str::trim)
+        })
 }
 
 impl References {
@@ -62,64 +64,61 @@ impl References {
             bibliography: matter.map(|m| m.references.clone()).unwrap_or_default(),
             cited: Vec::new(),
         };
-        let mut ids = std::collections::HashSet::new();
-        for entry in &result.bibliography {
-            identifier(&entry.id).map_err(|message| invalid(uri, message))?;
-            if !ids.insert(&entry.id)
-                || entry.text.trim().is_empty()
-                || entry.label.as_ref().is_some_and(|l| l.trim().is_empty())
-            {
-                return Err(invalid(
-                    uri,
-                    "invalid or duplicate bibliography entry".into(),
-                ));
-            }
-            if let Some(url) = &entry.url
-                && !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
-            {
-                return Err(invalid(
-                    uri,
-                    "bibliography URLs must use HTTP or HTTPS".into(),
-                ));
-            }
-        }
+        validate_bibliography(&result.bibliography, uri)?;
         for node in root.descendants() {
-            let data = node.data.borrow();
-            if let Some((tex, berlin_math::DisplayMode::Block)) =
-                crate::math::expression(&data.value)
-                && let Some(id) = expression(tex).map_err(|m| invalid(uri, m))?.0
-            {
-                let number = (result.equations.len() + 1).to_string();
-                if result.equations.insert(id, number).is_some() {
-                    return Err(invalid(uri, "duplicate equation label".into()));
-                }
-            }
-            if let NodeValue::Text(text) = &data.value {
-                if !commands(text).map_err(|m| invalid(uri, m))?.is_empty()
-                    && node.ancestors().skip(1).any(|ancestor| {
-                        matches!(
-                            ancestor.data.borrow().value,
-                            NodeValue::Link(_) | NodeValue::Image(_) | NodeValue::Heading(_)
-                        )
-                    })
-                {
-                    return Err(invalid(uri, "equation references and citations belong in prose, not headings, links or image descriptions".into()));
-                }
-                for (_, _, name, args) in commands(text).map_err(|m| invalid(uri, m))? {
-                    if name == "cite" {
-                        for id in args.split(',').map(str::trim) {
-                            if !result.bibliography.iter().any(|entry| entry.id == id) {
-                                return Err(invalid(uri, format!("unknown citation '{id}'")));
-                            }
-                            if !result.cited.iter().any(|seen| seen == id) {
-                                result.cited.push(id.into());
-                            }
-                        }
-                    }
-                }
-            }
+            result.observe_node(node, uri)?;
         }
         Ok(result)
+    }
+
+    fn observe_node<'a>(&mut self, node: &'a AstNode<'a>, uri: &str) -> Result<(), Error> {
+        let data = node.data.borrow();
+        let value = &data.value;
+        if let Some((tex, berlin_math::DisplayMode::Block)) = crate::math::expression(value) {
+            self.add_equation(tex)
+                .map_err(|message| invalid(uri, message))?;
+        }
+        if let NodeValue::Text(text) = value {
+            self.add_citations(node, text)
+                .map_err(|message| invalid(uri, message))?;
+        }
+        Ok(())
+    }
+
+    fn add_equation(&mut self, tex: &str) -> Result<(), String> {
+        if let Some(id) = expression(tex)?.0 {
+            let number = (self.equations.len() + 1).to_string();
+            if self.equations.insert(id, number).is_some() {
+                return Err("duplicate equation label".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn add_citations<'a>(&mut self, node: &'a AstNode<'a>, text: &str) -> Result<(), String> {
+        let commands = commands(text)?;
+        if !commands.is_empty() && inside_reference_label(node) {
+            return Err("equation references and citations belong in prose, not headings, links or image descriptions".into());
+        }
+        for command in commands
+            .iter()
+            .filter(|command| command.kind == CommandKind::Cite)
+        {
+            for id in citation_ids(command.arguments) {
+                self.cite(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn cite(&mut self, id: &str) -> Result<(), String> {
+        if !self.bibliography.iter().any(|entry| entry.id == id) {
+            return Err(format!("unknown citation '{id}'"));
+        }
+        if !self.cited.iter().any(|seen| seen == id) {
+            self.cited.push(id.into());
+        }
+        Ok(())
     }
 
     pub fn number(&self, id: &str) -> Result<&str, String> {
@@ -129,48 +128,52 @@ impl References {
             .ok_or_else(|| format!("unknown equation reference '{id}'"))
     }
 
-    fn inlines(&self, value: &str) -> Result<Vec<Inline>, String> {
+    fn inlines(&self, value: &str, commands: &[Command<'_>]) -> Result<Vec<Inline>, String> {
         let mut output = Vec::new();
         let mut offset = 0;
-        for (start, end, name, args) in commands(value)? {
-            if name == "label" {
-                return Err("labels must be inside display equations".into());
-            }
+        for command in commands {
             output.push(Inline::Text {
-                value: value[offset..start].into(),
+                value: value[offset..command.span.start].into(),
             });
-            if name == "cite" {
-                output.push(Inline::Text { value: "[".into() });
-                for (index, id) in args.split(',').map(str::trim).enumerate() {
-                    if index != 0 {
-                        output.push(Inline::Text { value: ", ".into() });
-                    }
-                    let label = self.citation_label(id)?;
+            match command.kind {
+                CommandKind::Label => return Err("labels must be inside display equations".into()),
+                CommandKind::Cite => self.citation_inlines(command.arguments, &mut output)?,
+                CommandKind::Ref | CommandKind::EquationRef => {
+                    let number = self.number(command.arguments)?;
+                    let label = if command.kind == CommandKind::EquationRef {
+                        format!("({number})")
+                    } else {
+                        number.into()
+                    };
                     output.push(Inline::CrossReference {
-                        target: ComponentId(format!("ref-{id}")),
+                        target: ComponentId(command.arguments.into()),
                         content: vec![Inline::Text { value: label }],
                     });
                 }
-                output.push(Inline::Text { value: "]".into() });
-            } else {
-                let number = self.number(&args)?.to_owned();
-                output.push(Inline::CrossReference {
-                    target: ComponentId(args),
-                    content: vec![Inline::Text {
-                        value: if name == "eqref" {
-                            format!("({number})")
-                        } else {
-                            number
-                        },
-                    }],
-                });
             }
-            offset = end;
+            offset = command.span.end;
         }
         output.push(Inline::Text {
             value: value[offset..].into(),
         });
         Ok(output)
+    }
+
+    fn citation_inlines(&self, arguments: &str, output: &mut Vec<Inline>) -> Result<(), String> {
+        output.push(Inline::Text { value: "[".into() });
+        for (index, id) in citation_ids(arguments).enumerate() {
+            if index != 0 {
+                output.push(Inline::Text { value: ", ".into() });
+            }
+            output.push(Inline::CrossReference {
+                target: ComponentId(format!("ref-{id}")),
+                content: vec![Inline::Text {
+                    value: self.citation_label(id)?,
+                }],
+            });
+        }
+        output.push(Inline::Text { value: "]".into() });
+        Ok(())
     }
 
     fn citation_label(&self, id: &str) -> Result<String, String> {
@@ -208,46 +211,35 @@ impl References {
 
     fn blocks(&self, blocks: &mut [Block]) -> Result<(), String> {
         for block in blocks {
-            match block {
-                Block::Math { tex } => {
-                    if let (Some(id), body) = expression(tex)? {
-                        *block = Block::Equation(Equation {
-                            number: self.number(&id)?.into(),
-                            id: ComponentId(id),
-                            tex: body,
-                        });
-                    }
-                }
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
-                    self.map_inlines(content)?
-                }
-                Block::Section { title, blocks, .. } => {
-                    self.map_inlines(title)?;
-                    self.blocks(blocks)?;
-                }
-                Block::BlockQuote { blocks }
-                | Block::Component { blocks, .. }
-                | Block::FootnoteDefinition { blocks, .. } => self.blocks(blocks)?,
-                Block::List(list) => {
-                    for item in &mut list.items {
-                        self.blocks(&mut item.blocks)?;
-                    }
-                }
-                Block::Table(table) => {
-                    for row in &mut table.rows {
-                        for cell in &mut row.cells {
-                            self.map_inlines(cell)?;
-                        }
-                    }
-                }
-                Block::Code(_)
-                | Block::Figure(_)
-                | Block::Html { .. }
-                | Block::ThematicBreak
-                | Block::Equation(_) => {}
+            self.resolve_equation(block)?;
+            // Code captions retain their original reference syntax.
+            if !matches!(block, Block::Code(_)) {
+                block
+                    .inline_passages_mut()
+                    .try_for_each(|passage| self.map_inlines(passage))?;
             }
+            block
+                .child_blocks_mut()
+                .try_for_each(|children| self.blocks(children))?;
         }
         Ok(())
+    }
+
+    fn resolve_equation(&self, block: &mut Block) -> Result<(), String> {
+        if let Block::Math { tex } = block
+            && let (Some(id), body) = expression(tex)?
+        {
+            *block = Block::Equation(Equation {
+                number: self.number(&id)?.into(),
+                id: ComponentId(id),
+                tex: body,
+            });
+        }
+        Ok(())
+    }
+
+    fn text_inlines(&self, value: &str) -> Result<Vec<Inline>, String> {
+        self.inlines(value, &commands(value)?)
     }
 
     fn map_inlines(&self, inlines: &mut Vec<Inline>) -> Result<(), String> {
@@ -255,7 +247,7 @@ impl References {
         for mut inline in std::mem::take(inlines) {
             match &mut inline {
                 Inline::Text { value } => {
-                    output.extend(self.inlines(value)?);
+                    output.extend(self.text_inlines(value)?);
                     continue;
                 }
                 Inline::Emphasis { content }
@@ -305,11 +297,12 @@ impl References {
     }
 
     pub fn render_text(&self, value: &str) -> Result<Option<String>, String> {
-        if commands(value)?.is_empty() {
+        let commands = commands(value)?;
+        if commands.is_empty() {
             return Ok(None);
         }
         let mut output = String::new();
-        for inline in self.inlines(value)? {
+        for inline in self.inlines(value, &commands)? {
             match inline {
                 Inline::Text { value } => output.push_str(&escape(&value)),
                 Inline::CrossReference { target, content } => output.push_str(&format!(
@@ -376,7 +369,40 @@ fn identifier(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn commands(value: &str) -> Result<Vec<(usize, usize, &str, String)>, String> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CommandKind {
+    Label,
+    Ref,
+    EquationRef,
+    Cite,
+}
+
+impl CommandKind {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "label" => Some(Self::Label),
+            "ref" => Some(Self::Ref),
+            "eqref" => Some(Self::EquationRef),
+            "cite" => Some(Self::Cite),
+            _ => None,
+        }
+    }
+
+    fn validate_arguments(self, arguments: &str) -> Result<(), String> {
+        match self {
+            Self::Cite => citation_ids(arguments).try_for_each(identifier),
+            _ => identifier(arguments),
+        }
+    }
+}
+
+struct Command<'a> {
+    span: Range<usize>,
+    kind: CommandKind,
+    arguments: &'a str,
+}
+
+fn commands(value: &str) -> Result<Vec<Command<'_>>, String> {
     let mut output = Vec::new();
     let mut offset = 0;
     while let Some(relative) = value[offset..].find('\\') {
@@ -384,33 +410,68 @@ fn commands(value: &str) -> Result<Vec<(usize, usize, &str, String)>, String> {
         let tail = &value[start + 1..];
         let length = tail.bytes().take_while(u8::is_ascii_alphabetic).count();
         if length == 0 {
-            offset = (start + 2).min(value.len());
-            while !value.is_char_boundary(offset) {
-                offset += 1;
-            }
+            offset = start + 1 + tail.chars().next().map_or(0, char::len_utf8);
             continue;
         }
         let name = &tail[..length];
         offset = start + 1 + length;
-        if !matches!(name, "label" | "ref" | "eqref" | "cite") {
-            continue;
+        if let Some(kind) = CommandKind::from_name(name) {
+            let (arguments, tail) = command_arguments(&value[offset..], name)?;
+            kind.validate_arguments(arguments)?;
+            offset = value.len() - tail.len();
+            output.push(Command {
+                span: start..offset,
+                kind,
+                arguments,
+            });
         }
-        let rest = value[offset..].trim_start();
-        let rest = rest
-            .strip_prefix('{')
-            .ok_or_else(|| format!("\\{name} needs a braced identifier"))?;
-        let (args, tail) = rest
-            .split_once('}')
-            .ok_or_else(|| format!("unclosed \\{name}"))?;
-        if name == "cite" {
-            for id in args.split(',').map(str::trim) {
-                identifier(id)?;
-            }
-        } else {
-            identifier(args)?;
-        }
-        offset = value.len() - tail.len();
-        output.push((start, offset, name, args.to_owned()));
     }
     Ok(output)
+}
+
+fn command_arguments<'a>(tail: &'a str, name: &str) -> Result<(&'a str, &'a str), String> {
+    let rest = tail
+        .trim_start()
+        .strip_prefix('{')
+        .ok_or_else(|| format!("\\{name} needs a braced identifier"))?;
+    rest.split_once('}')
+        .ok_or_else(|| format!("unclosed \\{name}"))
+}
+
+fn citation_ids(arguments: &str) -> impl Iterator<Item = &str> {
+    arguments.split(',').map(str::trim)
+}
+
+fn inside_reference_label<'a>(node: &'a AstNode<'a>) -> bool {
+    node.ancestors().skip(1).any(|ancestor| {
+        matches!(
+            ancestor.data.borrow().value,
+            NodeValue::Link(_) | NodeValue::Image(_) | NodeValue::Heading(_)
+        )
+    })
+}
+
+fn validate_bibliography(bibliography: &[Reference], uri: &str) -> Result<(), Error> {
+    let mut ids = HashSet::new();
+    for entry in bibliography {
+        identifier(&entry.id).map_err(|message| invalid(uri, message))?;
+        if !ids.insert(&entry.id)
+            || entry.text.trim().is_empty()
+            || entry.label.as_ref().is_some_and(|l| l.trim().is_empty())
+        {
+            return Err(invalid(
+                uri,
+                "invalid or duplicate bibliography entry".into(),
+            ));
+        }
+        if let Some(url) = &entry.url
+            && !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+        {
+            return Err(invalid(
+                uri,
+                "bibliography URLs must use HTTP or HTTPS".into(),
+            ));
+        }
+    }
+    Ok(())
 }

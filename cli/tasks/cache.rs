@@ -48,19 +48,11 @@ impl ArtifactCache {
         let mut path = self.project_root.canonicalize()?;
         for component in [".berlin", "cache", "artifacts-v1"] {
             path.push(component);
-            if create
-                && let Err(error) = fs::create_dir(&path)
-                && error.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(error.into());
+            if create {
+                create_cache_directory(&path)?;
             }
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                _ => bail!(
-                    "cache directory is not a real directory: {}",
-                    path.display()
-                ),
+            if !cache_directory_exists(&path)? {
+                return Ok(None);
             }
         }
         Ok(Some(path))
@@ -82,31 +74,11 @@ impl ArtifactCache {
             return Ok(None);
         };
         let path = directory.join(format!("{}.bin", key.0));
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_ENTRY => {}
-            _ => bail!("invalid cache entry: {}", path.display()),
+        if !cache_entry_exists(&path)? {
+            return Ok(None);
         }
-        let mut data = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_ENTRY + 1)
-            .read_to_end(&mut data)?;
-        if data.len() as u64 > MAX_ENTRY {
-            bail!("cache entry exceeds size limit");
-        }
-        let split = data
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .context("cache header missing")?;
-        let header: Header = serde_json::from_slice(&data[..split])?;
-        let bytes = &data[split + 1..];
-        if header.key != key.0 || header.checksum != checksum(&header.key, &header.value, bytes)? {
-            bail!("cache checksum mismatch");
-        }
-        Ok(Some(Artifact {
-            value: serde_json::from_value(header.value)?,
-            bytes: bytes.to_vec(),
-        }))
+        let data = read_cache_entry(&path)?;
+        decode_artifact(key, &data).map(Some)
     }
 
     pub fn store<T: Serialize>(&self, key: &CacheKey, artifact: &Artifact<T>) {
@@ -116,30 +88,103 @@ impl ArtifactCache {
     }
 
     fn write<T: Serialize>(&self, key: &CacheKey, artifact: &Artifact<T>) -> Result<(), Error> {
-        let value = serde_json::to_value(&artifact.value)?;
-        let header = serde_json::to_vec(&Header {
-            key: key.0.clone(),
-            checksum: checksum(&key.0, &value, &artifact.bytes)?,
-            value,
-        })?;
-        if (header.len() + 1 + artifact.bytes.len()) as u64 > MAX_ENTRY {
-            bail!("artifact exceeds cache size limit");
-        }
+        let header = encode_header(key, artifact)?;
         let directory = self.directory(true)?.context("missing cache directory")?;
         let path = directory.join(format!("{}.bin", key.0));
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if !metadata.is_file() => bail!("refusing non-file cache destination"),
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(&header)?;
-        temporary.write_all(b"\n")?;
-        temporary.write_all(&artifact.bytes)?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(path)?;
-        Ok(())
+        validate_cache_destination(&path)?;
+        install_cache_entry(&directory, &path, &header, &artifact.bytes)
     }
+}
+
+fn create_cache_directory(path: &Path) -> Result<(), Error> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn cache_directory_exists(path: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => bail!(
+            "cache directory is not a real directory: {}",
+            path.display()
+        ),
+    }
+}
+
+fn cache_entry_exists(path: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_ENTRY => Ok(true),
+        _ => bail!("invalid cache entry: {}", path.display()),
+    }
+}
+
+fn read_cache_entry(path: &Path) -> Result<Vec<u8>, Error> {
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_ENTRY + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_ENTRY {
+        bail!("cache entry exceeds size limit");
+    }
+    Ok(data)
+}
+
+fn decode_artifact<T: DeserializeOwned>(key: &CacheKey, data: &[u8]) -> Result<Artifact<T>, Error> {
+    let split = data
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .context("cache header missing")?;
+    let header: Header = serde_json::from_slice(&data[..split])?;
+    let bytes = &data[split + 1..];
+    if header.key != key.0 || header.checksum != checksum(&header.key, &header.value, bytes)? {
+        bail!("cache checksum mismatch");
+    }
+    Ok(Artifact {
+        value: serde_json::from_value(header.value)?,
+        bytes: bytes.to_vec(),
+    })
+}
+
+fn encode_header<T: Serialize>(key: &CacheKey, artifact: &Artifact<T>) -> Result<Vec<u8>, Error> {
+    let value = serde_json::to_value(&artifact.value)?;
+    let header = serde_json::to_vec(&Header {
+        key: key.0.clone(),
+        checksum: checksum(&key.0, &value, &artifact.bytes)?,
+        value,
+    })?;
+    if (header.len() + 1 + artifact.bytes.len()) as u64 > MAX_ENTRY {
+        bail!("artifact exceeds cache size limit");
+    }
+    Ok(header)
+}
+
+fn validate_cache_destination(path: &Path) -> Result<(), Error> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => bail!("refusing non-file cache destination"),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn install_cache_entry(
+    directory: &Path,
+    path: &Path,
+    header: &[u8],
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(header)?;
+    temporary.write_all(b"\n")?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    Ok(())
 }
 
 fn checksum(key: &str, value: &serde_json::Value, bytes: &[u8]) -> Result<String, Error> {

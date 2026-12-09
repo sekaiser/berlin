@@ -45,6 +45,15 @@ impl Store {
         if attempt.receipt.stage.as_deref() != Some(expected_stage) {
             bail!("release attempt stage mismatch");
         }
+        self.validate_attempt_outcome(attempt)?;
+        let payload = serde_json::to_string(attempt)?;
+        if payload.len() > ATTEMPT_LIMIT {
+            bail!("release attempt exceeds its size limit");
+        }
+        Ok(payload)
+    }
+
+    fn validate_attempt_outcome(&self, attempt: &Attempt) -> Result<(), Error> {
         match (&attempt.release, attempt.receipt.status.as_str()) {
             (Some(id), "succeeded") if attempt.phase == Phase::Sealing => {
                 let manifest = self.manifest(id)?;
@@ -59,11 +68,7 @@ impl Store {
             (None, "failed") => {}
             _ => bail!("release attempt outcome mismatch"),
         }
-        let payload = serde_json::to_string(attempt)?;
-        if payload.len() > ATTEMPT_LIMIT {
-            bail!("release attempt exceeds its size limit");
-        }
-        Ok(payload)
+        Ok(())
     }
 
     pub(crate) fn record_release_attempt(&self, attempt: &Attempt) -> Result<(), Error> {
@@ -121,6 +126,18 @@ impl Store {
             [pipeline],
             |r| r.get(0),
         )?;
+        let attempts = self.release_attempt_summaries(pipeline, limit)?;
+        tx.commit()?;
+        Ok(
+            serde_json::json!({"attempts":attempts,"total":total,"limit":limit,"order":"recorded_sequence_desc"}),
+        )
+    }
+
+    fn release_attempt_summaries(
+        &self,
+        pipeline: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, Error> {
         let mut query=self.connection.prepare("SELECT id FROM release_attempts WHERE (?1 IS NULL OR pipeline=?1) ORDER BY id DESC LIMIT ?2")?;
         let ids = query
             .query_map(params![pipeline, limit as i64], |r| r.get::<_, i64>(0))?
@@ -133,10 +150,7 @@ impl Store {
                 "duration_ms":attempt.receipt.duration_ms,"inputs":attempt.receipt.inputs.len(),"outputs":attempt.receipt.outputs.len(),
                 "diagnostics":attempt.receipt.diagnostics.len(),"catalogs":attempt.receipt.catalogs.len(),"error":attempt.receipt.error}));
         }
-        tx.commit()?;
-        Ok(
-            serde_json::json!({"attempts":attempts,"total":total,"limit":limit,"order":"recorded_sequence_desc"}),
-        )
+        Ok(attempts)
     }
     pub(super) fn release_lineage(
         &self,

@@ -363,3 +363,71 @@ fn document_links_use_current_routes_and_keep_source_anchors() {
     assert!(!standalone.as_str().contains("href="));
     assert!(!standalone.as_str().contains("id:target"));
 }
+
+#[test]
+fn fallback_heading_anchor_uses_visible_text_and_fragment_namespace() {
+    let heading = Block::Heading {
+        level: 2,
+        id: None,
+        content: vec![
+            Inline::Text {
+                value: " – Source: ".into(),
+            },
+            Inline::Emphasis {
+                content: vec![Inline::Text {
+                    value: "Résumé".into(),
+                }],
+            },
+            Inline::Html {
+                value: "<span></span>".into(),
+            },
+        ],
+    };
+    let context = berlin_document_html::FragmentContext {
+        namespace: "excerpt".into(),
+        heading_offset: 1,
+        ..Default::default()
+    };
+    let rendered = Renderer::default()
+        .render_fragment(&[heading], &context, None, 4096)
+        .unwrap();
+    assert!(
+        rendered
+            .as_str()
+            .starts_with("<h3><a href=\"#excerpt--source-résumé\"")
+    );
+}
+
+#[test]
+fn invalid_fragments_explain_their_failure_and_keep_the_math_error_source() {
+    use std::error::Error as _;
+
+    let renderer = Renderer::default();
+    let wrong_heading = Block::Heading {
+        level: 7,
+        id: None,
+        content: vec![],
+    };
+    let insufficient_budget = Block::Paragraph {
+        content: vec![Inline::Text {
+            value: "A paragraph".into(),
+        }],
+    };
+    for (block, budget, diagnostic) in [
+        (wrong_heading, 4096, "HeadingDepthExceeded"),
+        (insufficient_budget, 2, "ResourceLimit"),
+    ] {
+        let error = renderer
+            .render_fragment(&[block], &Default::default(), None, budget)
+            .unwrap_err();
+        assert!(error.to_string().starts_with(diagnostic));
+        assert!(error.source().is_none());
+    }
+    let math = Block::Math {
+        tex: r"\input{file.tex}".into(),
+    };
+    let error = renderer
+        .render_fragment(&[math], &Default::default(), None, 4096)
+        .unwrap_err();
+    assert_eq!(error.to_string(), error.source().unwrap().to_string());
+}

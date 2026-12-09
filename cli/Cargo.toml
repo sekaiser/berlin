@@ -30,7 +30,7 @@ berlin_content.workspace = true
 berlin_core.workspace = true
 berlin_pipeline_dsl = { path = "../crates/pipeline-dsl", version = "0.0.0" }
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["derive"] }
 csv.workspace = true
 yaml-rust = "0.4.5"
 env_logger.workspace = true

@@ -28,36 +28,35 @@ impl FromStr for PublicationDate {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let bytes = value.as_bytes();
-        let valid_shape = bytes.len() == 10
-            && bytes[4] == b'-'
-            && bytes[7] == b'-'
-            && bytes
-                .iter()
-                .enumerate()
-                .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit());
-        if !valid_shape {
+        if !has_date_shape(bytes) {
             return Err(InvalidPublicationDate(value.into()));
         }
         // Shape validation guarantees ASCII decimal fields.
         let year: u16 = value[..4].parse().unwrap();
-        let month: u8 = value[5..7].parse().unwrap();
+        let month: usize = value[5..7].parse().unwrap();
         let day: u8 = value[8..].parse().unwrap();
-        let maximum = match month {
-            2 if year.is_multiple_of(400)
-                || (year.is_multiple_of(4) && !year.is_multiple_of(100)) =>
-            {
-                29
-            }
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            _ => 0,
-        };
-        if day == 0 || day > maximum {
+        if day == 0 || day > month_length(year, month) {
             return Err(InvalidPublicationDate(value.into()));
         }
         Ok(Self(value.into()))
     }
+}
+
+fn has_date_shape(bytes: &[u8]) -> bool {
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+}
+
+fn month_length(year: u16, month: usize) -> u8 {
+    // Index zero is invalid, as are all indices beyond December.
+    let days = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let leap = year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100));
+    days.get(month).copied().unwrap_or_default() + u8::from(leap && month == 2)
 }
 
 impl TryFrom<String> for PublicationDate {

@@ -122,31 +122,39 @@ fn revision_status(path: &Path, limit: u64, sha256: &str) -> &'static str {
 fn identity(path: &Path, source: &str) -> Result<(String, String), Error> {
     let (id, title) = match path.extension().and_then(|e| e.to_str()) {
         Some("org") => org_identity(source)?,
-        Some("md" | "markdown") => {
-            let uri = url::Url::from_file_path(path)
-                .map_err(|_| anyhow::anyhow!("invalid Markdown path"))?
-                .to_string();
-            let document = markdown::Parser::new().parse(&markdown::Source::new(source, &uri)?)?;
-            ensure!(
-                document.id.0 != uri,
-                "Markdown review requires an explicit frontmatter id"
-            );
-            (
-                document.id.0,
-                document
-                    .metadata
-                    .title
-                    .context("article requires a title")?,
-            )
-        }
+        Some("md" | "markdown") => markdown_identity(path, source)?,
         _ => bail!("review supports .org, .md and .markdown articles"),
     };
     text(&id)?;
     text(&title)?;
     Ok((id, title))
 }
+fn markdown_identity(path: &Path, source: &str) -> Result<(String, String), Error> {
+    let uri = url::Url::from_file_path(path)
+        .map_err(|_| anyhow::anyhow!("invalid Markdown path"))?
+        .to_string();
+    let document = markdown::Parser::new().parse(&markdown::Source::new(source, &uri)?)?;
+    ensure!(
+        document.id.0 != uri,
+        "Markdown review requires an explicit frontmatter id"
+    );
+    Ok((
+        document.id.0,
+        document
+            .metadata
+            .title
+            .context("article requires a title")?,
+    ))
+}
+
 fn org_identity(source: &str) -> Result<(String, String), Error> {
-    let mut lines = source.lines().skip_while(|l| l.trim().is_empty());
+    let mut lines = source.lines().skip_while(|line| line.trim().is_empty());
+    let id = org_file_id(&mut lines)?;
+    let title = org_title(lines)?;
+    Ok((id, title))
+}
+
+fn org_file_id<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<String, Error> {
     ensure!(
         lines
             .next()
@@ -170,6 +178,10 @@ fn org_identity(source: &str) -> Result<(String, String), Error> {
         }
     }
     ensure!(ended, "unclosed Org property drawer");
+    id.context("Org review requires a file-level ID")
+}
+
+fn org_title<'a>(lines: impl Iterator<Item = &'a str>) -> Result<String, Error> {
     let mut title = None;
     // Only file keywords before the first heading/body block establish the title.
     for line in lines {
@@ -189,8 +201,5 @@ fn org_identity(source: &str) -> Result<(String, String), Error> {
             title = Some(line[8..].trim().to_owned());
         }
     }
-    Ok((
-        id.context("Org review requires a file-level ID")?,
-        title.context("article requires #+TITLE")?,
-    ))
+    title.context("article requires #+TITLE")
 }

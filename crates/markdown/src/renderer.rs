@@ -68,16 +68,7 @@ impl Renderer {
         )?;
         remove_ox_hugo_heading_markers(root);
         let has_math = crate::math::render(root, source.uri().as_str(), &references)?;
-        for node in root.descendants() {
-            let mut data = node.data.borrow_mut();
-            if let NodeValue::Text(text) = &data.value
-                && let Some(html) = references
-                    .render_text(text)
-                    .map_err(|message| crate::references::invalid(source.uri().as_str(), message))?
-            {
-                data.value = NodeValue::HtmlInline(html);
-            }
-        }
+        render_reference_links(root, &references, source.uri().as_str())?;
 
         let mut plugins = ComrakPlugins::default();
         plugins.render.codefence_syntax_highlighter = Some(&self.syntax_highlighter);
@@ -102,6 +93,24 @@ impl Default for Renderer {
             syntax_highlighter: SyntectAdapter::new(Some("base16-ocean.dark")),
         }
     }
+}
+
+fn render_reference_links<'a>(
+    root: &'a AstNode<'a>,
+    references: &crate::references::References,
+    uri: &str,
+) -> Result<(), Error> {
+    for node in root.descendants() {
+        let mut data = node.data.borrow_mut();
+        if let NodeValue::Text(text) = &data.value
+            && let Some(html) = references
+                .render_text(text)
+                .map_err(|message| crate::references::invalid(uri, message))?
+        {
+            data.value = NodeValue::HtmlInline(html);
+        }
+    }
+    Ok(())
 }
 
 fn normalize_shortcodes(source: &Source<'_>) -> Result<String, Error> {

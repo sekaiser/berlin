@@ -49,21 +49,27 @@ fn directory(project: &Project, account: &str) -> Result<PathBuf, Error> {
 fn create_directory(project: &Project, account: &str) -> Result<PathBuf, Error> {
     let path = directory(project, account)?;
     let parent = release::state_directory(project.root(), "connections")?;
-    for p in [parent.join("linkedin"), path.clone()] {
-        match fs::create_dir(&p) {
-            Ok(()) => release::sync_directory(p.parent().unwrap())?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        release::ensure_directory(&p)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
-        }
+    for directory in [parent.join("linkedin"), path.clone()] {
+        create_private_directory(&directory)?;
     }
     Ok(path)
 }
+
+fn create_private_directory(path: &Path) -> Result<(), Error> {
+    match fs::create_dir(path) {
+        Ok(()) => release::sync_directory(path.parent().expect("private directory parent"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    release::ensure_directory(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
     Ok(serde_json::from_str(&super::super::review::read_text(
         path,
@@ -91,15 +97,7 @@ pub(super) fn credential(
         return secret_env(name);
     }
     let file = directory(project, account)?.join("credentials.json");
-    release::ensure_file(&file)
-        .context("LinkedIn is not authorized; run 'announcement linkedin auth-start'")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(&file)?.permissions().mode() & 0o077 != 0 {
-            bail!("LinkedIn credentials require mode 600");
-        }
-    }
+    ensure_private_credential_file(&file)?;
     let c: Credentials = read(&file)?;
     if c.expires_at
         .is_some_and(|time| super::super::now().is_ok_and(|now| now >= time))
@@ -109,6 +107,19 @@ pub(super) fn credential(
     validate_token(&c.access_token)?;
     Ok(c.access_token)
 }
+fn ensure_private_credential_file(file: &Path) -> Result<(), Error> {
+    release::ensure_file(file)
+        .context("LinkedIn is not authorized; run 'announcement linkedin auth-start'")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(file)?.permissions().mode() & 0o077 != 0 {
+            bail!("LinkedIn credentials require mode 600");
+        }
+    }
+    Ok(())
+}
+
 fn validate_token(token: &str) -> Result<(), Error> {
     if token.is_empty() || token.len() > 16384 || token.chars().any(char::is_control) {
         bail!("invalid LinkedIn credential");
@@ -211,8 +222,38 @@ pub(crate) fn connect(
         super::organization::id(organization)?;
     }
     let token = secret_env(token_env)?;
-    let member = whoami(&mut Curl, &token, api_version)?;
-    let member = super::organization::bind(&mut Curl, &token, member, organization)?;
+    connect_with(
+        project,
+        account,
+        token,
+        confirm,
+        api_version,
+        organization,
+        &mut Curl,
+    )
+}
+
+fn connect_with(
+    project: &Project,
+    account: &str,
+    token: String,
+    confirm: Option<&str>,
+    api_version: &str,
+    organization: Option<&str>,
+    transport: &mut impl Transport,
+) -> Result<Value, Error> {
+    let member = whoami(transport, &token, api_version)?;
+    let member = super::organization::bind(transport, &token, member, organization)?;
+    confirm_connection(project, account, member, token, confirm)
+}
+
+fn confirm_connection(
+    project: &Project,
+    account: &str,
+    member: Target,
+    token: String,
+    confirm: Option<&str>,
+) -> Result<Value, Error> {
     if confirm != Some(member.member_urn.as_str()) {
         if confirm.is_some() {
             bail!("confirmed member differs from the authenticated member");
@@ -240,16 +281,39 @@ pub(crate) fn auth_start(
     api_version: &str,
     organization: Option<&str>,
 ) -> Result<Value, Error> {
+    validate_authorization_request(client_id, redirect, api_version, organization)?;
+    let _lock = super::super::store::lock(project)?;
+    let directory = create_directory(project, account)?;
+    let pending = pending_request(client_id, redirect, api_version, organization)?;
+    release::atomic_json(&directory.join("pending.json"), &pending)?;
+    authorization_request(account, &pending)
+}
+
+fn validate_authorization_request(
+    client_id: &str,
+    redirect: &Url,
+    api_version: &str,
+    organization: Option<&str>,
+) -> Result<(), Error> {
     super::version(api_version)?;
     if let Some(organization) = organization {
         super::organization::id(organization)?;
     }
+    validate_client_id(client_id)?;
+    validate_redirect(redirect)
+}
+
+fn validate_client_id(client_id: &str) -> Result<(), Error> {
     if client_id.is_empty()
         || client_id.len() > 256
         || !client_id.bytes().all(|b| b.is_ascii_alphanumeric())
     {
         bail!("invalid LinkedIn client ID");
     }
+    Ok(())
+}
+
+fn validate_redirect(redirect: &Url) -> Result<(), Error> {
     if redirect.scheme() != "https"
         || !redirect.username().is_empty()
         || redirect.password().is_some()
@@ -259,31 +323,40 @@ pub(crate) fn auth_start(
     {
         bail!("use the registered absolute HTTPS callback URL");
     }
-    let _lock = super::super::store::lock(project)?;
-    let directory = create_directory(project, account)?;
+    Ok(())
+}
+
+fn pending_request(
+    client_id: &str,
+    redirect: &Url,
+    api_version: &str,
+    organization: Option<&str>,
+) -> Result<Pending, Error> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|_| anyhow::anyhow!("secure OAuth state generation failed"))?;
     let state = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let pending = Pending {
+    Ok(Pending {
         client_id: client_id.into(),
         redirect_uri: redirect.clone(),
-        state: state.clone(),
+        state,
         created_at: super::super::now()?,
         api_version: api_version.into(),
         organization: organization.map(str::to_owned),
-    };
-    release::atomic_json(&directory.join("pending.json"), &pending)?;
+    })
+}
+
+fn authorization_request(account: &str, pending: &Pending) -> Result<Value, Error> {
     let mut url = Url::parse("https://www.linkedin.com/oauth/v2/authorization")?;
     url.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
-        ("client_id", client_id),
-        ("redirect_uri", redirect.as_str()),
-        ("state", &state),
-        ("scope", scopes(organization)),
+        ("client_id", pending.client_id.as_str()),
+        ("redirect_uri", pending.redirect_uri.as_str()),
+        ("state", &pending.state),
+        ("scope", scopes(pending.organization.as_deref())),
     ]);
     Ok(
-        json!({"account":account,"organization":organization,"authorization_url":url,"redirect_uri":redirect,"expires_in_seconds":900,
+        json!({"account":account,"organization":pending.organization,"authorization_url":url,"redirect_uri":pending.redirect_uri,"expires_in_seconds":900,
         "next":"Open the authorization URL yourself, then save the callback response locally and run auth-finish."}),
     )
 }
@@ -295,23 +368,8 @@ fn scopes(organization: Option<&str>) -> &'static str {
     }
 }
 fn callback(pending: &Pending, url: &Url, now: u64) -> Result<String, Error> {
-    if now < pending.created_at || now - pending.created_at > 900 {
-        bail!("OAuth request expired; start again");
-    }
-    if url.origin() != pending.redirect_uri.origin()
-        || url.path() != pending.redirect_uri.path()
-        || url.fragment().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        bail!("OAuth callback does not match the registered redirect");
-    }
-    let mut fields = std::collections::BTreeMap::new();
-    for (k, v) in url.query_pairs() {
-        if fields.insert(k.into_owned(), v.into_owned()).is_some() {
-            bail!("duplicate OAuth callback parameter");
-        }
-    }
+    validate_callback(pending, url, now)?;
+    let mut fields = callback_parameters(url)?;
     if fields.get("state") != Some(&pending.state) {
         bail!("OAuth state mismatch; start again");
     }
@@ -326,6 +384,32 @@ fn callback(pending: &Pending, url: &Url, now: u64) -> Result<String, Error> {
     }
     Ok(code)
 }
+
+fn validate_callback(pending: &Pending, url: &Url, now: u64) -> Result<(), Error> {
+    if now < pending.created_at || now - pending.created_at > 900 {
+        bail!("OAuth request expired; start again");
+    }
+    if url.origin() != pending.redirect_uri.origin()
+        || url.path() != pending.redirect_uri.path()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!("OAuth callback does not match the registered redirect");
+    }
+    Ok(())
+}
+
+fn callback_parameters(url: &Url) -> Result<std::collections::BTreeMap<String, String>, Error> {
+    let mut fields = std::collections::BTreeMap::new();
+    for (k, v) in url.query_pairs() {
+        if fields.insert(k.into_owned(), v.into_owned()).is_some() {
+            bail!("duplicate OAuth callback parameter");
+        }
+    }
+    Ok(fields)
+}
+
 pub(crate) fn auth_finish(
     project: &Project,
     account: &str,
@@ -333,27 +417,64 @@ pub(crate) fn auth_finish(
     secret_env_name: &str,
 ) -> Result<Value, Error> {
     let _lock = super::super::store::lock(project)?;
+    finish_with(
+        project,
+        account,
+        callback_file,
+        || secret_env(secret_env_name),
+        &mut Curl,
+    )
+}
+
+fn finish_with(
+    project: &Project,
+    account: &str,
+    callback_file: &Path,
+    secret: impl FnOnce() -> Result<String, Error>,
+    transport: &mut impl Transport,
+) -> Result<Value, Error> {
+    let (directory, pending, code) = load_callback(project, account, callback_file)?;
+    let body = exchange_body(&pending, &code, &secret()?);
+    consume_pending(&directory)?;
+    let (token, ttl) = exchange_token(transport, &body)?;
+    save_verified_token(project, account, transport, &pending, token, ttl)
+}
+
+fn load_callback(
+    project: &Project,
+    account: &str,
+    callback_file: &Path,
+) -> Result<(PathBuf, Pending, String), Error> {
     let directory = directory(project, account)?;
     let pending: Pending = read(&directory.join("pending.json"))?;
     let url = Url::parse(
         super::super::review::read_text(&project.root().join(callback_file), 64 * 1024)?.trim(),
     )?;
     let code = callback(&pending, &url, super::super::now()?)?;
-    let secret = secret_env(secret_env_name)?;
-    let body = url::form_urlencoded::Serializer::new(String::new())
+    Ok((directory, pending, code))
+}
+
+fn exchange_body(pending: &Pending, code: &str, secret: &str) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs([
             ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
+            ("code", code),
             ("client_id", pending.client_id.as_str()),
-            ("client_secret", secret.as_str()),
+            ("client_secret", secret),
             ("redirect_uri", pending.redirect_uri.as_str()),
         ])
-        .finish();
+        .finish()
+}
+
+fn consume_pending(directory: &Path) -> Result<(), Error> {
     // A failed or interrupted exchange requires a fresh login, never a replay of
     // a possibly consumed authorization code.
     fs::remove_file(directory.join("pending.json"))?;
-    release::sync_directory(&directory)?;
-    let response = Curl.send(Request {
+    release::sync_directory(directory)
+}
+
+fn exchange_token(transport: &mut impl Transport, body: &str) -> Result<(String, u64), Error> {
+    let response = transport.send(Request {
         method: "POST",
         url: Url::parse("https://www.linkedin.com/oauth/v2/accessToken")?,
         bearer: None,
@@ -373,9 +494,20 @@ pub(crate) fn auth_finish(
         .as_u64()
         .filter(|s| *s > 0 && *s <= 366 * 86400)
         .context("invalid LinkedIn token expiry")?;
-    let member = whoami(&mut Curl, &token, &pending.api_version)?;
+    Ok((token, ttl))
+}
+
+fn save_verified_token(
+    project: &Project,
+    account: &str,
+    transport: &mut impl Transport,
+    pending: &Pending,
+    token: String,
+    ttl: u64,
+) -> Result<Value, Error> {
+    let member = whoami(transport, &token, &pending.api_version)?;
     let member =
-        super::organization::bind(&mut Curl, &token, member, pending.organization.as_deref())?;
+        super::organization::bind(transport, &token, member, pending.organization.as_deref())?;
     save(
         project,
         account,
@@ -387,9 +519,16 @@ pub(crate) fn auth_finish(
     )
 }
 pub(crate) fn callback_page(project: &Project, url: &Url, output: &Path) -> Result<Value, Error> {
-    use base64::Engine;
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
+    validate_callback_page_url(url)?;
+    validate_callback_output(output)?;
+    let html = render_callback_page(url);
+    let parent = prepare_callback_directory(project, output)?;
+    let file = project.root().join(output);
+    write_callback_page(&parent, &file, &html)?;
+    Ok(json!({"path":file,"canonical_url":url,"remote_io":false}))
+}
+
+fn validate_callback_page_url(url: &Url) -> Result<(), Error> {
     if url.scheme() != "https"
         || url.query().is_some()
         || url.fragment().is_some()
@@ -398,6 +537,10 @@ pub(crate) fn callback_page(project: &Project, url: &Url, output: &Path) -> Resu
     {
         bail!("callback page requires its canonical HTTPS URL");
     }
+    Ok(())
+}
+
+fn validate_callback_output(output: &Path) -> Result<(), Error> {
     if output.as_os_str().is_empty()
         || output
             .components()
@@ -408,6 +551,12 @@ pub(crate) fn callback_page(project: &Project, url: &Url, output: &Path) -> Resu
     {
         bail!("callback output must be a confined source asset path");
     }
+    Ok(())
+}
+
+fn render_callback_page(url: &Url) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
     let template = include_str!("callback.html");
     let digest = |tag: &str| {
         let text = template
@@ -419,13 +568,16 @@ pub(crate) fn callback_page(project: &Project, url: &Url, output: &Path) -> Resu
             .0;
         base64::engine::general_purpose::STANDARD.encode(Sha256::digest(text.as_bytes()))
     };
-    let html = template
+    template
         .replace("@@SCRIPT_SHA@@", &digest("script"))
         .replace("@@STYLE_SHA@@", &digest("style"))
         .replace(
             "@@CANONICAL@@",
             &html_escape::encode_double_quoted_attribute(url.as_str()),
-        );
+        )
+}
+
+fn prepare_callback_directory(project: &Project, output: &Path) -> Result<PathBuf, Error> {
     let mut parent = project.root().to_owned();
     for component in output
         .parent()
@@ -440,20 +592,114 @@ pub(crate) fn callback_page(project: &Project, url: &Url, output: &Path) -> Resu
         }
         release::ensure_directory(&parent)?;
     }
-    let file = project.root().join(output);
-    let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
+    Ok(parent)
+}
+
+fn write_callback_page(parent: &Path, file: &Path, html: &str) -> Result<(), Error> {
+    use std::io::Write;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(html.as_bytes())?;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(&file)
+    temp.persist_noclobber(file)
         .map_err(|e| e.error)
         .context("callback page already exists; inspect it instead of overwriting it")?;
-    release::sync_directory(&parent)?;
-    Ok(json!({"path":file,"canonical_url":url,"remote_io":false}))
+    release::sync_directory(parent)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{fake, identity, response};
     use super::*;
+
+    #[test]
+    fn connection_confirmation_gates_local_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let project = Project::new(root.path().into(), vec![]);
+        let mut transport = fake(vec![identity("member")]);
+        let preview = connect_with(
+            &project,
+            "work",
+            "fixture-token".into(),
+            None,
+            API_VERSION,
+            None,
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(preview["authorized"], false);
+        assert!(target(&project, "work").unwrap().is_none());
+
+        let mut transport = fake(vec![identity("member")]);
+        let confirmed = connect_with(
+            &project,
+            "work",
+            "fixture-token".into(),
+            Some("urn:li:person:member"),
+            API_VERSION,
+            None,
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(confirmed["authorized"], true);
+        assert_eq!(
+            target(&project, "work").unwrap().unwrap().member_urn,
+            "urn:li:person:member"
+        );
+        assert!(credential(&project, "work", None).is_ok());
+        assert!(credential(&project, "work", Some("not a variable")).is_err());
+    }
+
+    #[test]
+    fn token_exchange_consumes_pending_authorization_on_success_and_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let project = Project::new(root.path().into(), vec![]);
+        let redirect = Url::parse("https://example.test/callback").unwrap();
+        for (account, succeed) in [("work", true), ("other", false)] {
+            let start =
+                auth_start(&project, account, "client", &redirect, API_VERSION, None).unwrap();
+            let authorization = Url::parse(start["authorization_url"].as_str().unwrap()).unwrap();
+            let state = authorization
+                .query_pairs()
+                .find(|(name, _)| name == "state")
+                .unwrap()
+                .1;
+            let mut callback = redirect.clone();
+            callback
+                .query_pairs_mut()
+                .append_pair("state", &state)
+                .append_pair("code", "fixture-code");
+            let file = root.path().join("callback.txt");
+            fs::write(&file, callback.as_str()).unwrap();
+            let mut transport = if succeed {
+                fake(vec![
+                    response(
+                        200,
+                        json!({"access_token":"fixture-token","expires_in":3600}),
+                    ),
+                    identity("member"),
+                ])
+            } else {
+                fake(vec![response(401, Value::Null)])
+            };
+            let result = finish_with(
+                &project,
+                account,
+                &file,
+                || Ok("fixture-secret".into()),
+                &mut transport,
+            );
+            assert_eq!(result.is_ok(), succeed);
+            assert!(
+                !directory(&project, account)
+                    .unwrap()
+                    .join("pending.json")
+                    .exists()
+            );
+            assert_eq!(target(&project, account).unwrap().is_some(), succeed);
+            assert_eq!(credential(&project, account, None).is_ok(), succeed);
+        }
+    }
+
     #[test]
     fn callback_requires_same_origin_path_state_unique_fields_and_live_request() {
         let p = Pending {

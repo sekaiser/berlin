@@ -120,61 +120,34 @@ fn validate_source_hash(source_hash: &str) -> Result<(), DocumentValidationError
 
 fn validate_blocks(blocks: &[Block]) -> Result<(), DocumentValidationError> {
     for block in blocks {
-        match block {
-            Block::Math { tex } => validate_non_empty("math expression", tex)?,
-            Block::Equation(equation) => {
-                validate_identifier("equation ID", &equation.id.0)?;
-                validate_identifier("equation number", &equation.number)?;
-                validate_non_empty("math expression", &equation.tex)?;
-            }
-            Block::Paragraph { content } => validate_inlines(content)?,
-            Block::Heading { level, content, .. } => {
-                validate_heading_level(*level)?;
-                validate_inlines(content)?;
-            }
-            Block::Section {
-                id,
-                level,
-                title,
-                blocks,
-                ..
-            } => {
-                validate_identifier("section ID", &id.0)?;
-                validate_heading_level(*level)?;
-                validate_inlines(title)?;
-                validate_blocks(blocks)?;
-            }
-            Block::Component {
-                id, name, blocks, ..
-            } => {
-                validate_identifier("component ID", &id.0)?;
-                validate_non_empty("component name", name)?;
-                validate_blocks(blocks)?;
-            }
-            Block::BlockQuote { blocks } | Block::FootnoteDefinition { blocks, .. } => {
-                validate_blocks(blocks)?;
-            }
-            Block::List(list) => {
-                for item in &list.items {
-                    validate_blocks(&item.blocks)?;
-                }
-            }
-            Block::Code(code) => {
-                if let Some(caption) = &code.caption {
-                    validate_inlines(caption)?;
-                }
-            }
-            Block::Table(table) => {
-                for row in &table.rows {
-                    for cell in &row.cells {
-                        validate_inlines(cell)?;
-                    }
-                }
-            }
-            Block::Figure(_) | Block::Html { .. } | Block::ThematicBreak => {}
-        }
+        validate_block_identity(block)?;
+        block.inline_passages().try_for_each(validate_inlines)?;
+        block.child_blocks().try_for_each(validate_blocks)?;
     }
     Ok(())
+}
+
+fn validate_block_identity(block: &Block) -> Result<(), DocumentValidationError> {
+    match block {
+        Block::Math { tex } => validate_non_empty("math expression", tex),
+        Block::Equation(equation) => validate_equation(equation),
+        Block::Heading { level, .. } => validate_heading_level(*level),
+        Block::Section { id, level, .. } => {
+            validate_identifier("section ID", &id.0)?;
+            validate_heading_level(*level)
+        }
+        Block::Component { id, name, .. } => {
+            validate_identifier("component ID", &id.0)?;
+            validate_non_empty("component name", name)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_equation(equation: &Equation) -> Result<(), DocumentValidationError> {
+    validate_identifier("equation ID", &equation.id.0)?;
+    validate_identifier("equation number", &equation.number)?;
+    validate_non_empty("math expression", &equation.tex)
 }
 
 fn validate_inlines(inlines: &[Inline]) -> Result<(), DocumentValidationError> {
@@ -315,6 +288,70 @@ pub enum Block {
         properties: BTreeMap<String, PropertyValue>,
         blocks: Vec<Block>,
     },
+}
+
+impl Block {
+    /// Child block groups in source order. Each list item owns a group.
+    pub fn child_blocks(&self) -> impl Iterator<Item = &[Block]> {
+        let (blocks, items) = match self {
+            Self::Section { blocks, .. }
+            | Self::Component { blocks, .. }
+            | Self::BlockQuote { blocks }
+            | Self::FootnoteDefinition { blocks, .. } => (Some(blocks.as_slice()), &[][..]),
+            Self::List(list) => (None, list.items.as_slice()),
+            _ => (None, &[][..]),
+        };
+        blocks
+            .into_iter()
+            .chain(items.iter().map(|item| item.blocks.as_slice()))
+    }
+
+    /// Passages owned directly by this block, including table cells.
+    pub fn inline_passages(&self) -> impl Iterator<Item = &[Inline]> {
+        let (passage, rows) = match self {
+            Self::Paragraph { content } | Self::Heading { content, .. } => {
+                (Some(content.as_slice()), &[][..])
+            }
+            Self::Section { title, .. } => (Some(title.as_slice()), &[][..]),
+            Self::Code(code) => (code.caption.as_deref(), &[][..]),
+            Self::Table(table) => (None, table.rows.as_slice()),
+            _ => (None, &[][..]),
+        };
+        passage.into_iter().chain(
+            rows.iter()
+                .flat_map(|row| row.cells.iter().map(Vec::as_slice)),
+        )
+    }
+    /// Mutable child block groups in source order. Each list item owns a group.
+    pub fn child_blocks_mut(&mut self) -> impl Iterator<Item = &mut [Block]> {
+        let (blocks, items) = match self {
+            Self::Section { blocks, .. }
+            | Self::Component { blocks, .. }
+            | Self::BlockQuote { blocks }
+            | Self::FootnoteDefinition { blocks, .. } => (Some(blocks.as_mut_slice()), &mut [][..]),
+            Self::List(list) => (None, list.items.as_mut_slice()),
+            _ => (None, &mut [][..]),
+        };
+        blocks
+            .into_iter()
+            .chain(items.iter_mut().map(|item| item.blocks.as_mut_slice()))
+    }
+
+    /// Mutable passages owned directly by this block, including table cells.
+    pub fn inline_passages_mut(&mut self) -> impl Iterator<Item = &mut Vec<Inline>> {
+        let (passage, rows) = match self {
+            Self::Paragraph { content } | Self::Heading { content, .. } => {
+                (Some(content), &mut [][..])
+            }
+            Self::Section { title, .. } => (Some(title), &mut [][..]),
+            Self::Code(code) => (code.caption.as_mut(), &mut [][..]),
+            Self::Table(table) => (None, table.rows.as_mut_slice()),
+            _ => (None, &mut [][..]),
+        };
+        passage
+            .into_iter()
+            .chain(rows.iter_mut().flat_map(|row| row.cells.iter_mut()))
+    }
 }
 
 /// A source-assigned number, not a renderer-generated counter. Importers retain
@@ -470,6 +507,21 @@ pub enum Inline {
     FootnoteReference {
         name: String,
     },
+}
+
+impl Inline {
+    /// Nested markup rendered inline. An image description has its own plain-text projection.
+    pub fn child_inlines(&self) -> Option<&[Inline]> {
+        match self {
+            Self::CrossReference { content, .. }
+            | Self::Emphasis { content }
+            | Self::Strong { content }
+            | Self::Strikethrough { content }
+            | Self::Link { content, .. } => Some(content),
+            Self::DocumentLink(link) => Some(&link.content),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::error::Error;
 use std::fmt;
 use std::path::Component;
 use std::path::Path;
@@ -164,72 +163,167 @@ impl Operation {
         }
     }
     pub fn signature(&self) -> OperationSignature<'_> {
+        self.describe().signature
+    }
+
+    /// The operation's data-flow contract and base label for a plan.
+    pub fn describe(&self) -> OperationDescription<'_> {
+        let (label, signature) = match self {
+            Self::LoadLatex { .. }
+            | Self::LoadOrg { .. }
+            | Self::LoadMarkdown { .. }
+            | Self::LoadData { .. }
+            | Self::LoadCss { .. }
+            | Self::LoadAssets { .. } => self.source_descriptor(),
+            Self::AssembleCatalog { .. }
+            | Self::Compose { .. }
+            | Self::ParseMarkdown
+            | Self::ParseDocuments
+            | Self::MergeDocuments
+            | Self::ParseResources { .. }
+            | Self::MapDocuments { .. } => self.transform_descriptor(),
+            Self::RenderHtml { .. }
+            | Self::RenderText { .. }
+            | Self::CompileDiagrams { .. }
+            | Self::CompilePapers { .. }
+            | Self::ExportOrg { .. }
+            | Self::CompileCss
+            | Self::CopyAssets => self.writer_descriptor(),
+        };
+        OperationDescription { label, signature }
+    }
+
+    fn source_descriptor(&self) -> (&'static str, OperationSignature<'_>) {
         match self {
-            Self::AssembleCatalog { parts, .. } => {
-                OperationSignature::artifact(parts, ArtifactKind::Catalog)
-            }
-            Self::Compose { .. } => {
-                OperationSignature::artifact(&[ArtifactKind::Catalog], ArtifactKind::Composed)
-            }
-            Self::RenderHtml { asset_mounts, .. } => OperationSignature {
-                inputs: Cow::Owned(
-                    std::iter::once(ArtifactKind::Composed)
-                        .chain(std::iter::repeat_n(
-                            ArtifactKind::StaticAssets,
-                            asset_mounts.len(),
-                        ))
-                        .collect(),
+            Self::LoadLatex { .. } => (
+                "load latex",
+                OperationSignature::source(ArtifactKind::LatexSources),
+            ),
+            Self::LoadOrg { .. } => (
+                "load org",
+                OperationSignature::source(ArtifactKind::OrgSources),
+            ),
+            Self::LoadMarkdown { .. } => (
+                "load markdown",
+                OperationSignature::source(ArtifactKind::MarkdownSources),
+            ),
+            Self::LoadData { .. } => (
+                "load data",
+                OperationSignature::source(ArtifactKind::DataSources),
+            ),
+            Self::LoadCss { .. } => (
+                "load css",
+                OperationSignature::source(ArtifactKind::CssSources),
+            ),
+            Self::LoadAssets { .. } => (
+                "load assets",
+                OperationSignature::source(ArtifactKind::StaticAssets),
+            ),
+            _ => unreachable!("descriptor dispatch requires a source operation"),
+        }
+    }
+
+    fn transform_descriptor(&self) -> (&'static str, OperationSignature<'_>) {
+        match self {
+            Self::AssembleCatalog { parts, .. } => (
+                "assemble resource catalog",
+                OperationSignature::artifact(parts, ArtifactKind::Catalog),
+            ),
+            Self::Compose { .. } => (
+                "compose",
+                OperationSignature::artifact(&[ArtifactKind::Catalog], ArtifactKind::Composed),
+            ),
+            Self::ParseMarkdown => (
+                "parse markdown",
+                OperationSignature::artifact(
+                    &[ArtifactKind::MarkdownSources],
+                    ArtifactKind::Documents,
                 ),
-                output: ArtifactKind::Website,
-                produces_value: false,
-                writes_output: true,
-            },
-            Self::RenderText { .. } => {
-                OperationSignature::output(&[ArtifactKind::Composed], ArtifactKind::PublicationText)
-            }
-            Self::LoadLatex { .. } => OperationSignature::source(ArtifactKind::LatexSources),
-            Self::CompileDiagrams { .. } => OperationSignature::artifact_and_output(
-                &[ArtifactKind::DataSources, ArtifactKind::StaticAssets],
-                ArtifactKind::StaticAssets,
             ),
-            Self::CompilePapers { .. } => OperationSignature::artifact_and_output(
-                &[ArtifactKind::LatexSources],
-                ArtifactKind::Documents,
+            Self::ParseDocuments => (
+                "parse semantic documents",
+                OperationSignature::artifact(&[ArtifactKind::DataSources], ArtifactKind::Documents),
             ),
-            Self::LoadOrg { .. } => OperationSignature::source(ArtifactKind::OrgSources),
-            Self::LoadMarkdown { .. } => OperationSignature::source(ArtifactKind::MarkdownSources),
-            Self::LoadData { .. } => OperationSignature::source(ArtifactKind::DataSources),
-            Self::LoadCss { .. } => OperationSignature::source(ArtifactKind::CssSources),
-            Self::LoadAssets { .. } => OperationSignature::source(ArtifactKind::StaticAssets),
-            Self::ExportOrg { .. } => OperationSignature::artifact_and_output(
-                &[ArtifactKind::OrgSources],
-                ArtifactKind::MarkdownSources,
+            Self::MergeDocuments => (
+                "merge documents",
+                OperationSignature::artifact(
+                    &[ArtifactKind::Documents, ArtifactKind::Documents],
+                    ArtifactKind::Documents,
+                ),
             ),
-            Self::ParseMarkdown => OperationSignature::artifact(
-                &[ArtifactKind::MarkdownSources],
-                ArtifactKind::Documents,
+            Self::ParseResources { .. } => (
+                "parse resources",
+                OperationSignature::artifact(
+                    &[ArtifactKind::DataSources],
+                    ArtifactKind::ExternalResources,
+                ),
             ),
-            Self::ParseResources { .. } => OperationSignature::artifact(
-                &[ArtifactKind::DataSources],
-                ArtifactKind::ExternalResources,
+            Self::MapDocuments { .. } => (
+                "map documents",
+                OperationSignature::artifact(&[ArtifactKind::Documents], ArtifactKind::Documents),
             ),
-            Self::ParseDocuments => {
-                OperationSignature::artifact(&[ArtifactKind::DataSources], ArtifactKind::Documents)
-            }
-            Self::MergeDocuments => OperationSignature::artifact(
-                &[ArtifactKind::Documents, ArtifactKind::Documents],
-                ArtifactKind::Documents,
+            _ => unreachable!("descriptor dispatch requires a transform operation"),
+        }
+    }
+
+    fn writer_descriptor(&self) -> (&'static str, OperationSignature<'_>) {
+        match self {
+            Self::RenderHtml { asset_mounts, .. } => (
+                "render HTML",
+                OperationSignature {
+                    inputs: Cow::Owned(
+                        std::iter::once(ArtifactKind::Composed)
+                            .chain(std::iter::repeat_n(
+                                ArtifactKind::StaticAssets,
+                                asset_mounts.len(),
+                            ))
+                            .collect(),
+                    ),
+                    output: ArtifactKind::Website,
+                    produces_value: false,
+                    writes_output: true,
+                },
             ),
-            Self::MapDocuments { .. } => {
-                OperationSignature::artifact(&[ArtifactKind::Documents], ArtifactKind::Documents)
-            }
-            Self::CompileCss => {
-                OperationSignature::output(&[ArtifactKind::CssSources], ArtifactKind::Stylesheets)
-            }
-            Self::CopyAssets => OperationSignature::output(
-                &[ArtifactKind::StaticAssets],
-                ArtifactKind::StaticAssets,
+            Self::RenderText { .. } => (
+                "render text",
+                OperationSignature::output(
+                    &[ArtifactKind::Composed],
+                    ArtifactKind::PublicationText,
+                ),
             ),
+            Self::CompileDiagrams { .. } => (
+                "compile diagrams",
+                OperationSignature::artifact_and_output(
+                    &[ArtifactKind::DataSources, ArtifactKind::StaticAssets],
+                    ArtifactKind::StaticAssets,
+                ),
+            ),
+            Self::CompilePapers { .. } => (
+                "compile papers",
+                OperationSignature::artifact_and_output(
+                    &[ArtifactKind::LatexSources],
+                    ArtifactKind::Documents,
+                ),
+            ),
+            Self::ExportOrg { .. } => (
+                "export org",
+                OperationSignature::artifact_and_output(
+                    &[ArtifactKind::OrgSources],
+                    ArtifactKind::MarkdownSources,
+                ),
+            ),
+            Self::CompileCss => (
+                "compile css",
+                OperationSignature::output(&[ArtifactKind::CssSources], ArtifactKind::Stylesheets),
+            ),
+            Self::CopyAssets => (
+                "copy assets",
+                OperationSignature::output(
+                    &[ArtifactKind::StaticAssets],
+                    ArtifactKind::StaticAssets,
+                ),
+            ),
+            _ => unreachable!("descriptor dispatch requires a writer operation"),
         }
     }
 
@@ -237,7 +331,7 @@ impl Operation {
         self.signature().output
     }
 
-    fn source_pattern(&self) -> Option<&str> {
+    pub fn source_pattern(&self) -> Option<&str> {
         match self {
             Self::LoadOrg { pattern }
             | Self::LoadLatex { pattern }
@@ -248,6 +342,11 @@ impl Operation {
             _ => None,
         }
     }
+}
+
+pub struct OperationDescription<'a> {
+    pub label: &'static str,
+    pub signature: OperationSignature<'a>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -365,99 +464,72 @@ impl PipelinePlan {
         let mut output_paths = HashMap::new();
 
         for node in &self.nodes {
-            if node.id.as_str().is_empty()
-                || node.id.as_str().len() > 256
-                || node.id.as_str().chars().any(char::is_control)
-            {
-                return Err(PipelineValidationError::InvalidCatalog {
-                    node: NodeId::new("graph"),
-                    message: "invalid or oversized graph node identity",
-                });
-            }
-            if node.dependencies.len() > 10_000 {
-                return Err(PipelineValidationError::InvalidCatalog {
-                    node: node.id.clone(),
-                    message: "graph dependency count exceeds 10000",
-                });
-            }
+            validate_node_bounds(node)?;
             if nodes_by_id.insert(node.id.clone(), node).is_some() {
                 return Err(PipelineValidationError::DuplicateNode(node.id.clone()));
             }
 
-            validate_operation_shape(node)?;
-            validate_source_pattern(node)?;
-            validate_paper_url(node)?;
-            validate_output(node, &mut output_paths)?;
-            if let Some(target) = &node.deployment {
-                let validation = if node.operation.website_config().is_some() {
-                    target.validate()
-                } else {
-                    Err("only website outputs support deployment")
-                };
-                validation.map_err(|message| PipelineValidationError::InvalidDeployment {
-                    node: node.id.clone(),
-                    message,
-                })?;
-            }
+            validate_node(node, &mut output_paths)?;
         }
 
-        // A composed renderer owns its complete product directory (including
-        // its manifest and theme assets). Other effects cannot silently replace
-        // part of that product after the renderer captured its inputs.
+        self.validate_output_ownership(&nodes_by_id)?;
+        Ok(nodes_by_id)
+    }
+
+    fn validate_output_ownership(
+        &self,
+        nodes_by_id: &HashMap<NodeId, &PipelineNode>,
+    ) -> Result<(), PipelineValidationError> {
+        // A composed renderer owns its complete product directory.
         for node in self.nodes.iter().filter(|node| {
             matches!(
                 node.operation,
                 Operation::RenderHtml { .. } | Operation::RenderText { .. }
             )
         }) {
-            let Some(root) = &node.output_path else {
+            self.validate_owned_output(node, nodes_by_id)?;
+        }
+        Ok(())
+    }
+
+    fn validate_owned_output(
+        &self,
+        node: &PipelineNode,
+        nodes_by_id: &HashMap<NodeId, &PipelineNode>,
+    ) -> Result<(), PipelineValidationError> {
+        let Some(root) = &node.output_path else {
+            return Ok(());
+        };
+        let ancestors = ancestor_ids(node, nodes_by_id);
+        for other in self.nodes.iter().filter(|other| other.id != node.id) {
+            let Some(path) = other
+                .output_path
+                .as_deref()
+                .filter(|path| paths_overlap(path, root))
+            else {
                 continue;
             };
-            let mut ancestors = HashSet::new();
-            let mut pending = node.dependencies.iter().collect::<Vec<_>>();
-            while let Some(id) = pending.pop() {
-                if ancestors.insert(id)
-                    && let Some(parent) = nodes_by_id.get(id)
-                {
-                    pending.extend(parent.dependencies.iter());
-                }
-            }
-            for other in self.nodes.iter().filter(|other| other.id != node.id) {
-                if let Some(path) = &other.output_path
-                    && (path.starts_with(root) || root.starts_with(path))
-                {
-                    if matches!(node.operation, Operation::RenderHtml { .. })
-                        && ancestors.contains(&other.id)
-                        && path != root
-                        && path.starts_with(root)
-                        && matches!(
-                            other.operation,
-                            Operation::CompilePapers { .. } | Operation::CompileDiagrams { .. }
-                        )
-                    {
-                        if self.nodes.iter().any(|candidate| {
-                            candidate.id != node.id
-                                && candidate.id != other.id
-                                && candidate.output_path.as_ref().is_some_and(|other_path| {
-                                    other_path.starts_with(path) || path.starts_with(other_path)
-                                })
-                        }) {
-                            return Err(PipelineValidationError::PublicationOutputConflict {
-                                first: node.id.clone(),
-                                second: other.id.clone(),
-                            });
-                        }
-                        continue;
-                    }
-                    return Err(PipelineValidationError::PublicationOutputConflict {
-                        first: node.id.clone(),
-                        second: other.id.clone(),
-                    });
-                }
+            let allowed = is_colocated_website_asset(node, other, root, path, &ancestors)
+                && self.asset_has_one_writer(node, other, path);
+            if !allowed {
+                return Err(PipelineValidationError::PublicationOutputConflict {
+                    first: node.id.clone(),
+                    second: other.id.clone(),
+                });
             }
         }
+        Ok(())
+    }
 
-        Ok(nodes_by_id)
+    fn asset_has_one_writer(&self, site: &PipelineNode, asset: &PipelineNode, path: &Path) -> bool {
+        !self.nodes.iter().any(|candidate| {
+            candidate.id != site.id
+                && candidate.id != asset.id
+                && candidate
+                    .output_path
+                    .as_deref()
+                    .is_some_and(|other| paths_overlap(other, path))
+        })
     }
 
     fn validate_dependencies(
@@ -483,6 +555,88 @@ impl PipelinePlan {
 
         TopologicalTraversal::new(nodes_by_id).order(&self.nodes)
     }
+}
+
+fn validate_node_bounds(node: &PipelineNode) -> Result<(), PipelineValidationError> {
+    if node.id.as_str().is_empty()
+        || node.id.as_str().len() > 256
+        || node.id.as_str().chars().any(char::is_control)
+    {
+        return Err(PipelineValidationError::InvalidCatalog {
+            node: NodeId::new("graph"),
+            message: "invalid or oversized graph node identity",
+        });
+    }
+    if node.dependencies.len() > 10_000 {
+        return Err(PipelineValidationError::InvalidCatalog {
+            node: node.id.clone(),
+            message: "graph dependency count exceeds 10000",
+        });
+    }
+    Ok(())
+}
+
+fn validate_node(
+    node: &PipelineNode,
+    outputs: &mut HashMap<PathBuf, NodeId>,
+) -> Result<(), PipelineValidationError> {
+    validate_operation_shape(node)?;
+    validate_source_pattern(node)?;
+    validate_paper_url(node)?;
+    validate_output(node, outputs)?;
+    validate_deployment(node)
+}
+
+fn validate_deployment(node: &PipelineNode) -> Result<(), PipelineValidationError> {
+    if let Some(target) = &node.deployment {
+        let validation = if node.operation.website_config().is_some() {
+            target.validate()
+        } else {
+            Err("only website outputs support deployment")
+        };
+        validation.map_err(|message| PipelineValidationError::InvalidDeployment {
+            node: node.id.clone(),
+            message,
+        })?;
+    }
+    Ok(())
+}
+
+fn ancestor_ids<'a>(
+    node: &'a PipelineNode,
+    nodes: &HashMap<NodeId, &'a PipelineNode>,
+) -> HashSet<&'a NodeId> {
+    let mut ancestors = HashSet::new();
+    let mut pending = node.dependencies.iter().collect::<Vec<_>>();
+    while let Some(id) = pending.pop() {
+        if ancestors.insert(id)
+            && let Some(parent) = nodes.get(id)
+        {
+            pending.extend(parent.dependencies.iter());
+        }
+    }
+    ancestors
+}
+
+fn paths_overlap(first: &Path, second: &Path) -> bool {
+    first.starts_with(second) || second.starts_with(first)
+}
+
+fn is_colocated_website_asset(
+    site: &PipelineNode,
+    asset: &PipelineNode,
+    root: &Path,
+    path: &Path,
+    ancestors: &HashSet<&NodeId>,
+) -> bool {
+    site.operation.website_config().is_some()
+        && ancestors.contains(&asset.id)
+        && path != root
+        && path.starts_with(root)
+        && matches!(
+            asset.operation,
+            Operation::CompilePapers { .. } | Operation::CompileDiagrams { .. }
+        )
 }
 
 fn validate_source_pattern(node: &PipelineNode) -> Result<(), PipelineValidationError> {
@@ -566,58 +720,59 @@ fn validate_output_path(
 
 // Validate variable arity before signature() can allocate its input vector.
 fn validate_operation_shape(node: &PipelineNode) -> Result<(), PipelineValidationError> {
-    if let Operation::RenderHtml { asset_mounts, .. } = &node.operation {
-        let mut mounts = Vec::<PathBuf>::new();
-        if asset_mounts.len() > 64 {
-            return Err(PipelineValidationError::InvalidCatalog {
-                node: node.id.clone(),
-                message: "HTML asset mount count exceeds 64",
-            });
+    let result = match &node.operation {
+        Operation::RenderHtml { asset_mounts, .. } => validate_asset_mounts(asset_mounts),
+        Operation::AssembleCatalog { parts, options } => {
+            validate_catalog_shape(parts, options, &node.dependencies)
         }
-        for mount in asset_mounts {
-            let path = Path::new(mount);
-            if mount.len() > 1024
-                || !is_confined_relative_path(path)
-                || mounts
-                    .iter()
-                    .any(|other| other.starts_with(path) || path.starts_with(other))
-            {
-                return Err(PipelineValidationError::InvalidCatalog {
-                    node: node.id.clone(),
-                    message: "HTML asset mounts must be confined, nonoverlapping relative paths",
-                });
-            }
-            mounts.push(path.to_owned());
-        }
+        _ => Ok(()),
+    };
+    result.map_err(|message| PipelineValidationError::InvalidCatalog {
+        node: node.id.clone(),
+        message,
+    })
+}
+
+fn validate_asset_mounts(asset_mounts: &[String]) -> Result<(), &'static str> {
+    if asset_mounts.len() > 64 {
+        return Err("HTML asset mount count exceeds 64");
     }
-    if let Operation::AssembleCatalog { parts, options } = &node.operation {
-        if parts.is_empty()
-            || parts.len() > 64
-            || parts.iter().any(|kind| {
-                !matches!(
-                    kind,
-                    ArtifactKind::Documents | ArtifactKind::ExternalResources
-                )
-            })
+    let mut mounts: Vec<&Path> = Vec::new();
+    for mount in asset_mounts {
+        let path = Path::new(mount);
+        if mount.len() > 1024
+            || !is_confined_relative_path(path)
+            || mounts.iter().any(|other| paths_overlap(path, other))
         {
-            return Err(PipelineValidationError::InvalidCatalog {
-                node: node.id.clone(),
-                message: "catalog requires 1..64 typed document/resource parts",
-            });
+            return Err("HTML asset mounts must be confined, nonoverlapping relative paths");
         }
-        if options.limits.validate().is_err() || options.resource_limits.validate().is_err() {
-            return Err(PipelineValidationError::InvalidCatalog {
-                node: node.id.clone(),
-                message: "invalid catalog resource limits",
-            });
-        }
-        let mut seen = HashSet::new();
-        if node.dependencies.iter().any(|id| !seen.insert(id)) {
-            return Err(PipelineValidationError::InvalidCatalog {
-                node: node.id.clone(),
-                message: "catalog has a duplicate dependency",
-            });
-        }
+        mounts.push(path);
+    }
+    Ok(())
+}
+
+fn validate_catalog_shape(
+    parts: &[ArtifactKind],
+    options: &berlin_publication::PublicationOptions,
+    dependencies: &[NodeId],
+) -> Result<(), &'static str> {
+    if parts.is_empty()
+        || parts.len() > 64
+        || parts.iter().any(|kind| {
+            !matches!(
+                kind,
+                ArtifactKind::Documents | ArtifactKind::ExternalResources
+            )
+        })
+    {
+        return Err("catalog requires 1..64 typed document/resource parts");
+    }
+    if options.limits.validate().is_err() || options.resource_limits.validate().is_err() {
+        return Err("invalid catalog resource limits");
+    }
+    let mut seen = HashSet::new();
+    if dependencies.iter().any(|id| !seen.insert(id)) {
+        return Err("catalog has a duplicate dependency");
     }
     Ok(())
 }
@@ -729,122 +884,51 @@ impl<'a> TopologicalTraversal<'a> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PipelineValidationError {
-    InvalidCatalog {
-        node: NodeId,
-        message: &'static str,
-    },
-    PublicationOutputConflict {
-        first: NodeId,
-        second: NodeId,
-    },
-    InvalidPaperUrl {
-        node: NodeId,
-        prefix: String,
-    },
-    InvalidDeployment {
-        node: NodeId,
-        message: &'static str,
-    },
+    #[error("pipeline catalog '{node}': {message}")]
+    InvalidCatalog { node: NodeId, message: &'static str },
+    #[error(
+        "OutputConflict: composed output '{first}' overlaps another writer '{second}'; use a separate output root/pipeline"
+    )]
+    PublicationOutputConflict { first: NodeId, second: NodeId },
+    #[error(
+        "pipeline paper node '{node}' requires a confined root-relative PDF URL prefix, got '{prefix}'"
+    )]
+    InvalidPaperUrl { node: NodeId, prefix: String },
+    #[error("pipeline deployment '{node}': {message}")]
+    InvalidDeployment { node: NodeId, message: &'static str },
+    #[error("pipeline node '{0}' is defined twice")]
     DuplicateNode(NodeId),
+    #[error("pipeline nodes '{first}' and '{second}' both write '{}'", .path.display())]
     DuplicateOutput {
         path: PathBuf,
         first: NodeId,
         second: NodeId,
     },
-    UnsafeSourcePattern {
-        node: NodeId,
-        pattern: String,
-    },
-    UnsafeOutputPath {
-        node: NodeId,
-        path: PathBuf,
-    },
+    #[error("pipeline source '{node}' must stay within the project root: '{pattern}'")]
+    UnsafeSourcePattern { node: NodeId, pattern: String },
+    #[error("pipeline output '{node}' must stay within the project root: '{}'", .path.display())]
+    UnsafeOutputPath { node: NodeId, path: PathBuf },
+    #[error("pipeline node '{0}' must declare an output path")]
     MissingOutputPath(NodeId),
+    #[error("pipeline node '{0}' cannot declare an output path")]
     UnexpectedOutputPath(NodeId),
+    #[error("pipeline node '{0}' requires input")]
     MissingInput(NodeId),
-    UnknownDependency {
-        node: NodeId,
-        dependency: NodeId,
-    },
-    UnavailableRuntimeOutput {
-        node: NodeId,
-        dependency: NodeId,
-    },
+    #[error("pipeline node '{node}' depends on unknown node '{dependency}'")]
+    UnknownDependency { node: NodeId, dependency: NodeId },
+    #[error("pipeline node '{node}' depends on effect-only node '{dependency}'")]
+    UnavailableRuntimeOutput { node: NodeId, dependency: NodeId },
+    #[error("pipeline node '{node}' requires inputs {expected:?}, got {actual:?}")]
     InvalidInputs {
         node: NodeId,
         expected: Vec<ArtifactKind>,
         actual: Vec<ArtifactKind>,
     },
+    #[error("pipeline contains a cycle at node '{0}'")]
     Cycle(NodeId),
 }
-
-impl fmt::Display for PipelineValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidCatalog { node, message } => {
-                write!(f, "pipeline catalog '{node}': {message}")
-            }
-            Self::PublicationOutputConflict { first, second } => write!(
-                f,
-                "OutputConflict: composed output '{first}' overlaps another writer '{second}'; use a separate output root/pipeline"
-            ),
-            Self::InvalidPaperUrl { node, prefix } => write!(
-                f,
-                "pipeline paper node '{node}' requires a confined root-relative PDF URL prefix, got '{prefix}'"
-            ),
-            Self::InvalidDeployment { node, message } => {
-                write!(f, "pipeline deployment '{node}': {message}")
-            }
-            Self::DuplicateNode(node) => write!(f, "pipeline node '{node}' is defined twice"),
-            Self::DuplicateOutput {
-                path,
-                first,
-                second,
-            } => write!(
-                f,
-                "pipeline nodes '{first}' and '{second}' both write '{}'",
-                path.display()
-            ),
-            Self::UnsafeSourcePattern { node, pattern } => write!(
-                f,
-                "pipeline source '{node}' must stay within the project root: '{pattern}'"
-            ),
-            Self::UnsafeOutputPath { node, path } => write!(
-                f,
-                "pipeline output '{node}' must stay within the project root: '{}'",
-                path.display()
-            ),
-            Self::MissingOutputPath(node) => {
-                write!(f, "pipeline node '{node}' must declare an output path")
-            }
-            Self::UnexpectedOutputPath(node) => {
-                write!(f, "pipeline node '{node}' cannot declare an output path")
-            }
-            Self::MissingInput(node) => write!(f, "pipeline node '{node}' requires input"),
-            Self::UnknownDependency { node, dependency } => write!(
-                f,
-                "pipeline node '{node}' depends on unknown node '{dependency}'"
-            ),
-            Self::UnavailableRuntimeOutput { node, dependency } => write!(
-                f,
-                "pipeline node '{node}' depends on effect-only node '{dependency}'"
-            ),
-            Self::InvalidInputs {
-                node,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "pipeline node '{node}' requires inputs {expected:?}, got {actual:?}"
-            ),
-            Self::Cycle(node) => write!(f, "pipeline contains a cycle at node '{node}'"),
-        }
-    }
-}
-
-impl Error for PipelineValidationError {}
 
 #[cfg(test)]
 #[path = "pipeline/unified_tests.rs"]

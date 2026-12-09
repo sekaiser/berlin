@@ -152,83 +152,15 @@ impl Loader<'_> {
         if depth > 32 {
             bail!("paper includes exceed 32 levels");
         }
-        let mut edits = Vec::new();
-        for token in commands(source) {
-            if !matches!(
-                token.name,
-                "input" | "include" | "includegraphics" | "bibliography"
-            ) {
-                continue;
-            }
-            if token.depth != 0 {
-                bail!(
-                    "paper resource declarations cannot be hidden in command arguments or macros"
-                );
-            }
-            let (options, rest) = optional(&source[token.end..])?;
-            let (name, tail) = group(rest)?;
-            let end = source.len() - tail.len();
-            let replacement = match token.name {
-                "input" | "include" => {
-                    if options.is_some() {
-                        bail!("include options are unsupported");
-                    }
-                    let path = self.path(name, "tex")?;
-                    if !self.active.insert(path.clone()) {
-                        bail!("cyclic paper include: {}", path.display());
-                    }
-                    let text = self.text(&path)?;
-                    let expanded = self.expand(&text.text, depth + 1)?;
-                    self.active.remove(&path);
-                    if token.name == "include" {
-                        format!("\n\\clearpage\n{expanded}\n\\clearpage\n")
-                    } else {
-                        format!("\n{expanded}\n")
-                    }
-                }
-                "includegraphics" => {
-                    if let Some(options) = options
-                        && !options.split(',').all(|option| {
-                            matches!(
-                                option.trim().split('=').next().unwrap_or_default(),
-                                "width" | "height" | "scale" | "keepaspectratio"
-                            )
-                        })
-                    {
-                        bail!(
-                            "graphics options support width, height, scale and keepaspectratio; cropping/pages/rotation are not silently approximated"
-                        );
-                    }
-                    let path = self.path(name, "pdf")?;
-                    let extension = path
-                        .extension()
-                        .and_then(|v| v.to_str())
-                        .context("image needs an extension")?
-                        .to_ascii_lowercase();
-                    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "pdf") {
-                        bail!("paper figures support PNG, JPEG and PDF sources");
-                    }
-                    let staged = self.resource(&path, &extension, None)?;
-                    format!(
-                        "\\includegraphics{}{{{}}}",
-                        options.map(|o| format!("[{o}]")).unwrap_or_default(),
-                        staged.display()
-                    )
-                }
-                "bibliography" => {
-                    let mut names = Vec::new();
-                    for name in name.split(',').map(str::trim) {
-                        let path = self.path(name, "bib")?;
-                        self.text(&path)?;
-                        let staged = self.resource(&path, "bib", None)?;
-                        names.push(staged.with_extension("").to_string_lossy().into_owned());
-                    }
-                    format!("\\bibliography{{{}}}", names.join(","))
-                }
-                _ => unreachable!(),
-            };
-            edits.push((token.start..end, replacement));
-        }
+        let edits = commands(source)
+            .into_iter()
+            .filter_map(|token| ResourceCommand::from_name(token.name).map(|kind| (token, kind)))
+            .map(|(token, kind)| {
+                let (options, name, end) = resource_arguments(source, &token)?;
+                self.expand_resource(kind, name, options, depth)
+                    .map(|replacement| (token.start..end, replacement))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut expanded = source.to_owned();
         for (range, value) in edits.into_iter().rev() {
             expanded.replace_range(range, &value);
@@ -239,13 +171,74 @@ impl Loader<'_> {
         Ok(expanded)
     }
 
+    fn expand_resource(
+        &mut self,
+        command: ResourceCommand,
+        name: &str,
+        options: Option<&str>,
+        depth: usize,
+    ) -> Result<String, Error> {
+        match command {
+            ResourceCommand::Include { page_break } => {
+                self.include(name, options, depth, page_break)
+            }
+            ResourceCommand::Graphics => self.graphics(name, options),
+            ResourceCommand::Bibliography => self.bibliography(name),
+        }
+    }
+
+    fn include(
+        &mut self,
+        name: &str,
+        options: Option<&str>,
+        depth: usize,
+        page_break: bool,
+    ) -> Result<String, Error> {
+        if options.is_some() {
+            bail!("include options are unsupported");
+        }
+        let path = self.path(name, "tex")?;
+        if !self.active.insert(path.clone()) {
+            bail!("cyclic paper include: {}", path.display());
+        }
+        let text = self.text(&path)?;
+        let expanded = self.expand(&text.text, depth + 1)?;
+        self.active.remove(&path);
+        let boundary = if page_break { "\\clearpage\n" } else { "" };
+        Ok(format!("\n{boundary}{expanded}\n{boundary}"))
+    }
+
+    fn graphics(&mut self, name: &str, options: Option<&str>) -> Result<String, Error> {
+        let options = format_graphics_options(options)?;
+        let path = self.path(name, "pdf")?;
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .context("image needs an extension")?
+            .to_ascii_lowercase();
+        if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "pdf") {
+            bail!("paper figures support PNG, JPEG and PDF sources");
+        }
+        let staged = self.resource(&path, &extension, None)?;
+        Ok(format!(
+            "\\includegraphics{options}{{{}}}",
+            staged.display()
+        ))
+    }
+
+    fn bibliography(&mut self, names: &str) -> Result<String, Error> {
+        let mut staged = Vec::new();
+        for name in names.split(',').map(str::trim) {
+            let path = self.path(name, "bib")?;
+            self.text(&path)?;
+            let path = self.resource(&path, "bib", None)?;
+            staged.push(path.with_extension("").to_string_lossy().into_owned());
+        }
+        Ok(format!("\\bibliography{{{}}}", staged.join(",")))
+    }
+
     fn class(&mut self, source: &str) -> Result<(String, String), Error> {
-        let token = commands(source)
-            .into_iter()
-            .find(|token| token.name == "documentclass")
-            .context("missing document class")?;
-        let (_, rest) = optional(&source[token.end..])?;
-        let (name, _) = group(rest)?;
+        let name = document_class(source)?;
         if matches!(name, "article" | "report" | "book") {
             return Ok((name.into(), String::new()));
         }
@@ -258,6 +251,62 @@ impl Loader<'_> {
         self.resource(&path, "cls", Some(format!("{name}.cls").into()))?;
         Ok((base, macros))
     }
+}
+
+fn document_class(source: &str) -> Result<&str, Error> {
+    let token = commands(source)
+        .into_iter()
+        .find(|token| token.name == "documentclass")
+        .context("missing document class")?;
+    let (_, rest) = optional(&source[token.end..])?;
+    group(rest).map(|(name, _)| name).map_err(Into::into)
+}
+
+enum ResourceCommand {
+    Include { page_break: bool },
+    Graphics,
+    Bibliography,
+}
+
+impl ResourceCommand {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "input" => Some(Self::Include { page_break: false }),
+            "include" => Some(Self::Include { page_break: true }),
+            "includegraphics" => Some(Self::Graphics),
+            "bibliography" => Some(Self::Bibliography),
+            _ => None,
+        }
+    }
+}
+
+fn resource_arguments<'a>(
+    source: &'a str,
+    token: &berlin_paper::tex::Command<'_>,
+) -> Result<(Option<&'a str>, &'a str, usize), Error> {
+    if token.depth != 0 {
+        bail!("paper resource declarations cannot be hidden in command arguments or macros");
+    }
+    let (options, rest) = optional(&source[token.end..])?;
+    let (name, tail) = group(rest)?;
+    Ok((options, name, source.len() - tail.len()))
+}
+
+fn format_graphics_options(options: Option<&str>) -> Result<String, Error> {
+    let Some(options) = options else {
+        return Ok(String::new());
+    };
+    if !options.split(',').all(|option| {
+        matches!(
+            option.trim().split('=').next().unwrap_or_default(),
+            "width" | "height" | "scale" | "keepaspectratio"
+        )
+    }) {
+        bail!(
+            "graphics options support width, height, scale and keepaspectratio; cropping/pages/rotation are not silently approximated"
+        );
+    }
+    Ok(format!("[{options}]"))
 }
 
 fn class_wrapper(source: &str) -> Result<(String, String), Error> {
@@ -278,33 +327,50 @@ fn class_wrapper(source: &str) -> Result<(String, String), Error> {
             consumed = token.start + definition.len();
             continue;
         }
-        let (_, rest) = optional(&source[token.end..])?;
-        let (value, tail) = group(rest)?;
-        consumed = source.len() - tail.len();
-        // Version annotations after ProvidesClass / NeedsTeXFormat are metadata.
-        let (_, tail) = optional(tail)?;
-        consumed = consumed.max(source.len() - tail.len());
-        match token.name {
-            "NeedsTeXFormat" if value == "LaTeX2e" => {}
-            "ProvidesClass" if simple_name(value) => {}
-            "LoadClass" if matches!(value, "article" | "report" | "book") && base.is_none() => {
-                base = Some(value.to_owned())
-            }
-            "RequirePackage"
-                if value.split(',').all(|v| {
-                    matches!(
-                        v.trim(),
-                        "amsmath" | "amsfonts" | "amssymb" | "graphicx" | "tikz" | "hyperref"
-                    )
-                }) => {}
-            _ => bail!(
-                "custom class wrappers support only standard class inheritance, supported packages and literal macros; found \\{}",
-                token.name
-            ),
-        }
+        let (value, end) = class_arguments(source, &token)?;
+        consumed = end;
+        validate_class_declaration(&mut base, token.name, value)?;
     }
     Ok((
         base.context("custom class needs one standard LoadClass")?,
         macros,
     ))
+}
+
+fn class_arguments<'a>(
+    source: &'a str,
+    token: &berlin_paper::tex::Command<'_>,
+) -> Result<(&'a str, usize), Error> {
+    let (_, rest) = optional(&source[token.end..])?;
+    let (value, tail) = group(rest)?;
+    let end = source.len() - tail.len();
+    // Version annotations after ProvidesClass / NeedsTeXFormat are metadata.
+    let (_, tail) = optional(tail)?;
+    Ok((value, end.max(source.len() - tail.len())))
+}
+
+fn validate_class_declaration(
+    base: &mut Option<String>,
+    command: &str,
+    value: &str,
+) -> Result<(), Error> {
+    match command {
+        "NeedsTeXFormat" if value == "LaTeX2e" => {}
+        "ProvidesClass" if simple_name(value) => {}
+        "LoadClass" if matches!(value, "article" | "report" | "book") && base.is_none() => {
+            *base = Some(value.to_owned());
+        }
+        "RequirePackage" if value.split(',').all(supported_class_package) => {}
+        _ => bail!(
+            "custom class wrappers support only standard class inheritance, supported packages and literal macros; found \\{command}"
+        ),
+    }
+    Ok(())
+}
+
+fn supported_class_package(name: &str) -> bool {
+    matches!(
+        name.trim(),
+        "amsmath" | "amsfonts" | "amssymb" | "graphicx" | "tikz" | "hyperref"
+    )
 }

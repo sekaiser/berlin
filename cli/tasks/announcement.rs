@@ -1,4 +1,5 @@
 //! Channel exports, exact-content approvals, and explicit delivery boundaries.
+mod curl;
 pub(crate) mod delivery;
 pub(crate) mod linkedin;
 mod markdown;
@@ -85,6 +86,19 @@ impl Snapshot {
     }
 
     fn validate(&self) -> Result<(), Error> {
+        self.validate_channel_binding()?;
+        self.validate_identity()?;
+        self.validate_text()?;
+        if let Some(image) = &self.image {
+            validate_image(image)?;
+        }
+        if self.channel == Channel::DevTo {
+            self.validate_dev()?;
+        }
+        Ok(())
+    }
+
+    fn validate_channel_binding(&self) -> Result<(), Error> {
         match (&self.substack, &self.channel) {
             (Some(body), Channel::Substack) if self.schema_version == 2 => {
                 substack::validate(self, body)?;
@@ -98,15 +112,11 @@ impl Snapshot {
             }
             target.validate()?;
         }
-        if !matches!(self.schema_version, 1 | 2)
-            || (self.schema_version == 1
-                && (self.channel != Channel::LinkedIn || self.image.is_some()))
-        {
-            bail!("unsupported announcement snapshot version");
-        }
-        if self.fingerprint_version != 1 {
-            bail!("unsupported announcement document fingerprint version");
-        }
+        Ok(())
+    }
+
+    fn validate_identity(&self) -> Result<(), Error> {
+        self.validate_version()?;
         validate_account(&self.account)?;
         for id in [
             &self.before_release,
@@ -123,6 +133,23 @@ impl Snapshot {
         }
         release::validate_url(&self.website_url)?;
         self.website_destination.validate().map_err(Error::msg)?;
+        Ok(())
+    }
+
+    fn validate_version(&self) -> Result<(), Error> {
+        if !matches!(self.schema_version, 1 | 2)
+            || (self.schema_version == 1
+                && (self.channel != Channel::LinkedIn || self.image.is_some()))
+        {
+            bail!("unsupported announcement snapshot version");
+        }
+        if self.fingerprint_version != 1 {
+            bail!("unsupported announcement document fingerprint version");
+        }
+        Ok(())
+    }
+
+    fn validate_text(&self) -> Result<(), Error> {
         if self.text.len()
             > if matches!(self.channel, Channel::DevTo | Channel::Substack) {
                 2 * 1024 * 1024
@@ -139,91 +166,26 @@ impl Snapshot {
         if release::digest(self.text.as_bytes()) != self.text_sha256 {
             bail!("announcement text hash does not match its bytes");
         }
-        if let Some(image) = &self.image {
-            release::validate_url(&image.url)?;
-            release::validate_id(&image.sha256)?;
-            if image.alt.trim().is_empty() {
-                bail!("teaser image requires alternative text");
-            }
-        }
-        if self.channel == Channel::DevTo {
-            let value: serde_json::Value = serde_json::from_str(&self.text)?;
-            let article = value["article"]
-                .as_object()
-                .context("DEV payload requires an article object")?;
-            if value.as_object().is_none_or(|v| v.len() != 1)
-                || article.keys().any(|k| {
-                    !matches!(
-                        k.as_str(),
-                        "title"
-                            | "body_markdown"
-                            | "published"
-                            | "canonical_url"
-                            | "description"
-                            | "main_image"
-                            | "tags"
-                    )
-                })
-            {
-                bail!("unsupported DEV payload fields");
-            }
-            if article
-                .get("body_markdown")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| {
-                    s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-                        .starts_with("---")
-                })
-            {
-                bail!(
-                    "DEV body frontmatter can override draft/account settings; remove it before approval"
-                );
-            }
-            if value["article"]["published"] != false
-                || value["article"]["canonical_url"] != self.article_url.as_str()
-                || !value["article"]["body_markdown"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty())
-                || !value["article"]["title"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty())
-            {
-                bail!("DEV edition must be a nonempty draft with the sealed canonical URL");
-            }
-            if value["article"]["main_image"]
-                != self
-                    .image
-                    .as_ref()
-                    .map(|i| serde_json::Value::String(i.url.to_string()))
-                    .unwrap_or(serde_json::Value::Null)
-            {
-                bail!("DEV teaser image differs from the captured image");
-            }
-            if article.get("description").is_some_and(|v| !v.is_string()) {
-                bail!("DEV description must be text");
-            }
-            if let Some(tags) = article.get("tags") {
-                let tags = tags
-                    .as_str()
-                    .context("DEV tags must be a comma-separated string")?;
-                let tags = tags
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>();
-                if tags.len() > 4
-                    || tags.iter().any(|t| {
-                        t.len() > 30
-                            || !t
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                    })
-                {
-                    bail!("DEV supports at most four tags of up to 30 lowercase letters/digits");
-                }
-            }
-        }
         Ok(())
+    }
+
+    fn validate_dev(&self) -> Result<(), Error> {
+        let value: serde_json::Value = serde_json::from_str(&self.text)?;
+        let article = value["article"]
+            .as_object()
+            .context("DEV payload requires an article object")?;
+        validate_dev_fields(&value, article)?;
+        validate_dev_body(article, &self.article_url)?;
+        if value["article"]["main_image"]
+            != self
+                .image
+                .as_ref()
+                .map(|i| serde_json::Value::String(i.url.to_string()))
+                .unwrap_or(serde_json::Value::Null)
+        {
+            bail!("DEV teaser image differs from the captured image");
+        }
+        validate_dev_metadata(article)
     }
 
     fn approval_allowed(&self) -> bool {
@@ -277,6 +239,104 @@ impl Snapshot {
         }
         Ok(url)
     }
+}
+
+fn validate_image(image: &packages::Image) -> Result<(), Error> {
+    release::validate_url(&image.url)?;
+    release::validate_id(&image.sha256)?;
+    if image.alt.trim().is_empty() {
+        bail!("teaser image requires alternative text");
+    }
+    Ok(())
+}
+
+type DevFields = serde_json::Map<String, serde_json::Value>;
+
+fn validate_dev_fields(value: &serde_json::Value, article: &DevFields) -> Result<(), Error> {
+    if value.as_object().is_none_or(|v| v.len() != 1)
+        || article.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "title"
+                    | "body_markdown"
+                    | "published"
+                    | "canonical_url"
+                    | "description"
+                    | "main_image"
+                    | "tags"
+            )
+        })
+    {
+        bail!("unsupported DEV payload fields");
+    }
+    Ok(())
+}
+
+fn validate_dev_body(article: &DevFields, article_url: &Url) -> Result<(), Error> {
+    if article
+        .get("body_markdown")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| {
+            s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                .starts_with("---")
+        })
+    {
+        bail!(
+            "DEV body frontmatter can override draft/account settings; remove it before approval"
+        );
+    }
+    if article
+        .get("published")
+        .and_then(serde_json::Value::as_bool)
+        != Some(false)
+        || article
+            .get("canonical_url")
+            .and_then(serde_json::Value::as_str)
+            != Some(article_url.as_str())
+        || !article
+            .get("body_markdown")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || !article
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        bail!("DEV edition must be a nonempty draft with the sealed canonical URL");
+    }
+    Ok(())
+}
+
+fn validate_dev_metadata(article: &DevFields) -> Result<(), Error> {
+    if article.get("description").is_some_and(|v| !v.is_string()) {
+        bail!("DEV description must be text");
+    }
+    if let Some(tags) = article.get("tags") {
+        validate_dev_tags(tags)?;
+    }
+    Ok(())
+}
+
+fn validate_dev_tags(tags: &serde_json::Value) -> Result<(), Error> {
+    let tags = tags
+        .as_str()
+        .context("DEV tags must be a comma-separated string")?;
+    let tags = tags
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    if tags.len() > 4
+        || tags.iter().any(|t| {
+            t.len() > 30
+                || !t
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+    {
+        bail!("DEV supports at most four tags of up to 30 lowercase letters/digits");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -383,11 +443,7 @@ fn validate_account(account: &str) -> Result<(), Error> {
 }
 
 fn load_source(project: &Project, source: &Source) -> Result<Snapshot, Error> {
-    let manifest = review::read_text(
-        &project.root().join(&source.directory).join("manifest.json"),
-        8 * 1024 * 1024,
-    )?;
-    if serde_json::from_str::<serde_json::Value>(&manifest)?["schema_version"] == 2 {
+    if is_channel_package(project, &source.directory)? {
         return packages::snapshot(
             project,
             &source.directory,
@@ -412,37 +468,50 @@ pub(crate) fn review(
 ) -> Result<Review, Error> {
     let snapshot = load_source(project, source)?;
     if let Some(confirm) = approve {
-        if confirm != snapshot.id()? {
-            bail!(
-                "approval must match the current review ID; preview and review the exact text first"
-            );
-        }
-        if !snapshot.approval_allowed() {
-            if snapshot.channel == Channel::Substack && !substack::has_destination(&snapshot.text) {
-                bail!("set publication_url in substack.json before approving this edition");
-            }
-            bail!("cannot approve empty text or text beyond Berlin's default character limit");
-        }
-        if snapshot.channel == Channel::Substack {
-            substack::check_preview(project, source, &snapshot)?;
-        }
-        let _lock = store::lock(project)?;
-        let history = store::load(project)?;
-        if !history
-            .iter()
-            .any(|entry| entry.approval.review_id == confirm)
-        {
-            store::approve(
-                project,
-                &Approval {
-                    review_id: confirm.into(),
-                    snapshot: snapshot.clone(),
-                    approved_at_unix_seconds: now()?,
-                },
-            )?;
-        }
+        validate_approval(project, source, &snapshot, confirm)?;
+        save_approval(project, &snapshot, confirm)?;
     }
     review_with_history(snapshot, &store::load(project)?)
+}
+
+fn validate_approval(
+    project: &Project,
+    source: &Source,
+    snapshot: &Snapshot,
+    confirm: &str,
+) -> Result<(), Error> {
+    if confirm != snapshot.id()? {
+        bail!("approval must match the current review ID; preview and review the exact text first");
+    }
+    if !snapshot.approval_allowed() {
+        if snapshot.channel == Channel::Substack && !substack::has_destination(&snapshot.text) {
+            bail!("set publication_url in substack.json before approving this edition");
+        }
+        bail!("cannot approve empty text or text beyond Berlin's default character limit");
+    }
+    if snapshot.channel == Channel::Substack {
+        substack::check_preview(project, source, snapshot)?;
+    }
+    Ok(())
+}
+
+fn save_approval(project: &Project, snapshot: &Snapshot, confirm: &str) -> Result<(), Error> {
+    let _lock = store::lock(project)?;
+    let history = store::load(project)?;
+    if !history
+        .iter()
+        .any(|entry| entry.approval.review_id == confirm)
+    {
+        store::approve(
+            project,
+            &Approval {
+                review_id: confirm.into(),
+                snapshot: snapshot.clone(),
+                approved_at_unix_seconds: now()?,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn review_with_history(snapshot: Snapshot, history: &[HistoryEntry]) -> Result<Review, Error> {
@@ -482,6 +551,50 @@ pub(crate) fn record(
     confirm: &str,
 ) -> Result<Publication, Error> {
     let snapshot = load_source(project, source)?;
+    let post_url = validate_report(project, source, &snapshot, url, confirm)?;
+    // Inspect before creating a lock/state directory so unapproved requests are read-only.
+    require_approval(&store::load(project)?, confirm)?;
+    let _lock = store::lock(project)?;
+    record_reviewed_publication(project, &snapshot, post_url, confirm)
+}
+
+fn record_reviewed_publication(
+    project: &Project,
+    snapshot: &Snapshot,
+    post_url: Url,
+    confirm: &str,
+) -> Result<Publication, Error> {
+    let history = store::load(project)?;
+    let approved = require_approval(&history, confirm)?;
+    if let Some(existing) = &approved.publication {
+        return recorded_url(existing, &post_url);
+    }
+    validate_new_report(&history, snapshot, &post_url)?;
+    let publication = Publication {
+        schema_version: 1,
+        review_id: confirm.into(),
+        post_url,
+        evidence: Evidence::UserReported,
+        recorded_at_unix_seconds: now()?,
+    };
+    store::record(project, &publication)?;
+    Ok(publication)
+}
+
+fn recorded_url(existing: &Publication, url: &Url) -> Result<Publication, Error> {
+    if &existing.post_url == url {
+        return Ok(existing.clone());
+    }
+    bail!("this review already has a reported publication; its URL will not be overwritten");
+}
+
+fn validate_report(
+    project: &Project,
+    source: &Source,
+    snapshot: &Snapshot,
+    url: &str,
+    confirm: &str,
+) -> Result<Url, Error> {
     if snapshot.channel == Channel::DevTo {
         bail!(
             "DEV draft delivery has its own verified delivery record; do not report a draft as a public announcement"
@@ -494,41 +607,30 @@ pub(crate) fn record(
     }
     let post_url = snapshot.publication_url(url)?;
     if snapshot.channel == Channel::Substack {
-        substack::check_preview(project, source, &snapshot)?;
+        substack::check_preview(project, source, snapshot)?;
     }
-    // Inspect before creating a lock/state directory so unapproved requests are read-only.
-    require_approval(&store::load(project)?, confirm)?;
-    let _lock = store::lock(project)?;
-    let history = store::load(project)?;
-    let approved = require_approval(&history, confirm)?;
-    if let Some(existing) = &approved.publication {
-        if existing.post_url == post_url {
-            return Ok(existing.clone());
-        }
-        bail!("this review already has a reported publication; its URL will not be overwritten");
-    }
-    for entry in &history {
+    Ok(post_url)
+}
+
+fn validate_new_report(
+    history: &[HistoryEntry],
+    snapshot: &Snapshot,
+    url: &Url,
+) -> Result<(), Error> {
+    for entry in history {
         if let Some(publication) = &entry.publication {
-            if entry.approval.snapshot.same_revision(&snapshot) {
+            if entry.approval.snapshot.same_revision(snapshot) {
                 bail!(
                     "this document revision/account already has a reported announcement: {}",
                     publication.post_url
                 );
             }
-            if publication.post_url == post_url {
+            if &publication.post_url == url {
                 bail!("this post URL is already recorded against another review");
             }
         }
     }
-    let publication = Publication {
-        schema_version: 1,
-        review_id: confirm.into(),
-        post_url,
-        evidence: Evidence::UserReported,
-        recorded_at_unix_seconds: now()?,
-    };
-    store::record(project, &publication)?;
-    Ok(publication)
+    Ok(())
 }
 
 fn require_approval<'a>(history: &'a [HistoryEntry], id: &str) -> Result<&'a HistoryEntry, Error> {
@@ -551,59 +653,7 @@ pub(crate) fn status(
                 && document.is_none_or(|id| id == entry.approval.snapshot.document.id.0)
         })
         .collect::<Vec<_>>();
-    let reviews = match directory {
-        Some(directory)
-            if serde_json::from_str::<serde_json::Value>(&review::read_text(
-                &project.root().join(directory).join("manifest.json"),
-                8 * 1024 * 1024,
-            )?)?["schema_version"]
-                == 2 =>
-        {
-            let value: serde_json::Value = serde_json::from_str(&review::read_text(
-                &project.root().join(directory).join("manifest.json"),
-                64 * 1024,
-            )?)?;
-            let id = value["document"]
-                .as_str()
-                .context("missing package document")?;
-            if document.is_some_and(|d| d != id) {
-                bail!("document is not in this package");
-            }
-            let account = account.context("package status requires an account")?;
-            let mut result = vec![];
-            for channel in [
-                Channel::LinkedIn,
-                Channel::X,
-                Channel::DevTo,
-                Channel::Substack,
-            ] {
-                let optional = match channel {
-                    Channel::DevTo => Some("devto.json"),
-                    Channel::Substack => Some("substack.json"),
-                    _ => None,
-                };
-                if let Some(file) = optional
-                    && !project.root().join(directory).join(file).try_exists()?
-                {
-                    continue;
-                }
-                result.push(review_with_history(
-                    packages::snapshot(project, directory, id, account, channel)?,
-                    &history,
-                )?);
-            }
-            result
-        }
-        Some(directory) => review::Export::open(project, directory)?
-            .snapshots(
-                account.context("review-directory status requires an account")?,
-                document,
-            )?
-            .into_iter()
-            .map(|snapshot| review_with_history(snapshot, &history))
-            .collect::<Result<Vec<_>, _>>()?,
-        None => Vec::new(),
-    };
+    let reviews = reviews_in_directory(project, directory, account, document, &history)?;
     Ok(Status {
         schema_version: 1,
         remote_verified: false,
@@ -613,43 +663,94 @@ pub(crate) fn status(
     })
 }
 
+fn is_channel_package(project: &Project, directory: &Path) -> Result<bool, Error> {
+    let path = project.root().join(directory).join("manifest.json");
+    let manifest = review::read_text(&path, 8 * 1024 * 1024)?;
+    let value: serde_json::Value = serde_json::from_str(&manifest)?;
+    Ok(value["schema_version"] == 2)
+}
+
+fn reviews_in_directory(
+    project: &Project,
+    directory: Option<&Path>,
+    account: Option<&str>,
+    document: Option<&str>,
+    history: &[HistoryEntry],
+) -> Result<Vec<Review>, Error> {
+    let Some(directory) = directory else {
+        return Ok(Vec::new());
+    };
+    if is_channel_package(project, directory)? {
+        return package_reviews(project, directory, account, document, history);
+    }
+    review::Export::open(project, directory)?
+        .snapshots(
+            account.context("review-directory status requires an account")?,
+            document,
+        )?
+        .into_iter()
+        .map(|snapshot| review_with_history(snapshot, history))
+        .collect()
+}
+
+fn package_reviews(
+    project: &Project,
+    directory: &Path,
+    account: Option<&str>,
+    document: Option<&str>,
+    history: &[HistoryEntry],
+) -> Result<Vec<Review>, Error> {
+    let id = package_document(project, directory, document)?;
+    let account = account.context("package status requires an account")?;
+    let mut reviews = Vec::new();
+    for channel in [
+        Channel::LinkedIn,
+        Channel::X,
+        Channel::DevTo,
+        Channel::Substack,
+    ] {
+        if channel_available(project, directory, &channel)? {
+            let snapshot = packages::snapshot(project, directory, &id, account, channel)?;
+            reviews.push(review_with_history(snapshot, history)?);
+        }
+    }
+    Ok(reviews)
+}
+
+fn package_document(
+    project: &Project,
+    directory: &Path,
+    document: Option<&str>,
+) -> Result<String, Error> {
+    let path = project.root().join(directory).join("manifest.json");
+    let manifest: serde_json::Value = serde_json::from_str(&review::read_text(&path, 64 * 1024)?)?;
+    let id = manifest["document"]
+        .as_str()
+        .context("missing package document")?;
+    if document.is_some_and(|document| document != id) {
+        bail!("document is not in this package");
+    }
+    Ok(id.to_owned())
+}
+
+fn channel_available(
+    project: &Project,
+    directory: &Path,
+    channel: &Channel,
+) -> Result<bool, Error> {
+    let optional = match channel {
+        Channel::DevTo => "devto.json",
+        Channel::Substack => "substack.json",
+        _ => return Ok(true),
+    };
+    Ok(project.root().join(directory).join(optional).try_exists()?)
+}
+
 /// Syntax and host check only. No claim that this URL is a post, belongs to the
 /// named account, exists, or contains the approved text. Strip share tracking.
 fn channel_post_url(channel: &Channel, value: &str) -> Result<Url, Error> {
     let mut url = Url::parse(value)?;
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || !match channel {
-            Channel::LinkedIn => {
-                matches!(url.host_str(), Some("linkedin.com" | "www.linkedin.com"))
-            }
-            Channel::X => matches!(
-                url.host_str(),
-                Some("x.com" | "www.x.com" | "twitter.com" | "www.twitter.com")
-            ),
-            Channel::DevTo => false,
-            Channel::Substack => {
-                url.host_str().is_some()
-                    && url
-                        .path()
-                        .trim_end_matches('/')
-                        .strip_prefix("/p/")
-                        .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
-            }
-        }
-        || url.path().trim_matches('/').is_empty()
-    {
-        bail!(
-            "use an HTTPS {} publication URL without credentials or a port",
-            match channel {
-                Channel::X => "x.com",
-                Channel::Substack => "Substack /p/slug",
-                _ => "linkedin.com",
-            }
-        );
-    }
+    validate_post_url(channel, &url)?;
     match channel {
         Channel::X => url.set_host(Some("x.com"))?,
         Channel::LinkedIn => url.set_host(Some("www.linkedin.com"))?,
@@ -662,6 +763,47 @@ fn channel_post_url(channel: &Channel, value: &str) -> Result<Url, Error> {
         url.set_path(&path);
     }
     Ok(url)
+}
+
+fn validate_post_url(channel: &Channel, url: &Url) -> Result<(), Error> {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || !post_host_matches(channel, url)
+        || url.path().trim_matches('/').is_empty()
+    {
+        bail!(
+            "use an HTTPS {} publication URL without credentials or a port",
+            match channel {
+                Channel::X => "x.com",
+                Channel::Substack => "Substack /p/slug",
+                _ => "linkedin.com",
+            }
+        );
+    }
+    Ok(())
+}
+
+fn post_host_matches(channel: &Channel, url: &Url) -> bool {
+    match channel {
+        Channel::LinkedIn => {
+            matches!(url.host_str(), Some("linkedin.com" | "www.linkedin.com"))
+        }
+        Channel::X => matches!(
+            url.host_str(),
+            Some("x.com" | "www.x.com" | "twitter.com" | "www.twitter.com")
+        ),
+        Channel::DevTo => false,
+        Channel::Substack => {
+            url.host_str().is_some()
+                && url
+                    .path()
+                    .trim_end_matches('/')
+                    .strip_prefix("/p/")
+                    .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
+        }
+    }
 }
 
 fn now() -> Result<u64, Error> {

@@ -30,21 +30,33 @@ fn render_blocks(blocks: &[Block]) -> Vec<String> {
 
 fn render_block(block: &Block) -> Option<String> {
     let text = match block {
-        Block::Math { tex } => format!("\\[\n{tex}\n\\]"),
-        Block::Equation(equation) => format!("\\[\n{}\n\\] ({})", equation.tex, equation.number),
         Block::Paragraph { content } | Block::Heading { content, .. } => render_inlines(content),
         Block::BlockQuote { blocks } => render_block_quote(blocks),
         Block::List(list) => render_list(list),
-        Block::Code(code) => render_code(code),
-        Block::Figure(figure) => render_figure(figure),
-        Block::Html { value } => strip_html(value),
         Block::Table(table) => render_table(table),
-        Block::ThematicBreak => "—".into(),
         Block::FootnoteDefinition { name, blocks } => render_footnote_definition(name, blocks),
         Block::Section { title, blocks, .. } => render_section(title, blocks),
         Block::Component { blocks, .. } => render_blocks(blocks).join("\n\n"),
+        Block::Math { .. }
+        | Block::Equation(_)
+        | Block::Code(_)
+        | Block::Figure(_)
+        | Block::Html { .. }
+        | Block::ThematicBreak => render_leaf(block),
     };
     non_empty(text)
+}
+
+fn render_leaf(block: &Block) -> String {
+    match block {
+        Block::Math { tex } => format!("\\[\n{tex}\n\\]"),
+        Block::Equation(equation) => format!("\\[\n{}\n\\] ({})", equation.tex, equation.number),
+        Block::Code(code) => render_code(code),
+        Block::Figure(figure) => render_figure(figure),
+        Block::Html { value } => strip_html(value),
+        Block::ThematicBreak => "—".into(),
+        _ => unreachable!("container blocks are handled before their leaves"),
+    }
 }
 
 fn render_block_quote(blocks: &[Block]) -> String {
@@ -148,10 +160,6 @@ fn render_inlines(inlines: &[Inline]) -> String {
 
 fn render_inline(text: &mut String, inline: &Inline) {
     match inline {
-        Inline::Math { tex } => {
-            let _ = write!(text, "\\({tex}\\)");
-        }
-        Inline::Text { value } | Inline::Code { value } => text.push_str(value),
         Inline::Emphasis { content }
         | Inline::CrossReference { content, .. }
         | Inline::Strong { content }
@@ -167,12 +175,29 @@ fn render_inline(text: &mut String, inline: &Inline) {
             description,
             ..
         } => render_image(text, source, description),
+        Inline::Math { .. }
+        | Inline::Text { .. }
+        | Inline::Code { .. }
+        | Inline::Html { .. }
+        | Inline::SoftBreak
+        | Inline::LineBreak
+        | Inline::FootnoteReference { .. } => render_literal(text, inline),
+    }
+}
+
+fn render_literal(text: &mut String, inline: &Inline) {
+    match inline {
+        Inline::Math { tex } => {
+            let _ = write!(text, "\\({tex}\\)");
+        }
+        Inline::Text { value } | Inline::Code { value } => text.push_str(value),
         Inline::Html { value } => text.push_str(&strip_html(value)),
         Inline::SoftBreak => text.push(' '),
         Inline::LineBreak => text.push('\n'),
         Inline::FootnoteReference { name } => {
             let _ = write!(text, "[{name}]");
         }
+        _ => unreachable!("structured inlines are handled before literal output"),
     }
 }
 

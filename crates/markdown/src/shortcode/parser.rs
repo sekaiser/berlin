@@ -29,113 +29,68 @@ pub(crate) struct Shortcode {
 }
 
 fn parse_kwarg_value(pair: Pair<Rule>) -> tera::Value {
-    let mut val = None;
-    for p in pair.into_inner() {
-        match p.as_rule() {
-            Rule::boolean => match p.as_str() {
-                "true" => val = Some(tera::Value::Bool(true)),
-                "false" => val = Some(tera::Value::Bool(false)),
-                _ => unreachable!(),
-            },
-            Rule::string => val = Some(tera::Value::String(replace_string_markers(p.as_str()))),
-            Rule::float => {
-                val = Some(tera::to_value(p.as_str().parse::<f64>().unwrap()).unwrap());
-            }
-            Rule::int => {
-                val = Some(tera::to_value(p.as_str().parse::<i64>().unwrap()).unwrap());
-            }
-            Rule::array => {
-                let mut vals = vec![];
-                for p2 in p.into_inner() {
-                    match p2.as_rule() {
-                        Rule::literal => vals.push(parse_kwarg_value(p2)),
-                        _ => unreachable!("Got something other than literal in an array: {:?}", p2),
-                    }
-                }
-                val = Some(tera::Value::Array(vals));
-            }
-            _ => unreachable!("Unknown literal: {:?}", p),
-        };
+    let value = pair.into_inner().next().expect("literal value");
+    match value.as_rule() {
+        Rule::boolean => tera::Value::Bool(value.as_str() == "true"),
+        Rule::string => tera::Value::String(replace_string_markers(value.as_str())),
+        Rule::float => tera::to_value(value.as_str().parse::<f64>().unwrap()).unwrap(),
+        Rule::int => tera::to_value(value.as_str().parse::<i64>().unwrap()).unwrap(),
+        Rule::array => tera::Value::Array(value.into_inner().map(parse_kwarg_value).collect()),
+        _ => unreachable!("Unknown literal: {value:?}"),
     }
-
-    val.unwrap()
 }
 
-/// Returns (shortcode_name, kwargs)
 fn parse_shortcode_call(pair: Pair<Rule>) -> (String, tera::Value) {
-    let mut name = None;
-    let mut args = tera::Map::new();
+    let mut parts = pair.into_inner();
+    let name = parts.next().expect("shortcode name").as_str().to_owned();
+    let args = parts.map(|part| parse_shortcode_arg(part, &name)).collect();
+    (name, tera::Value::Object(args))
+}
 
-    for p in pair.into_inner() {
-        match p.as_rule() {
-            Rule::ident => {
-                name = Some(p.as_span().as_str().to_string());
-            }
-            Rule::kwarg => {
-                let mut arg_name = None;
-                let mut arg_val = None;
-                for p2 in p.into_inner() {
-                    match p2.as_rule() {
-                        Rule::ident => {
-                            arg_name = Some(p2.as_span().as_str().to_string());
-                        }
-                        Rule::literal => {
-                            arg_val = Some(parse_kwarg_value(p2));
-                        }
-                        Rule::string => {
-                            arg_name = name.clone();
-                            arg_val =
-                                Some(tera::Value::String(replace_string_markers(p2.as_str())));
-                        }
-
-                        _ => unreachable!("Got something unexpected in a kwarg: {:?}", p2),
-                    }
-                }
-
-                if let Some((Some(name), Some(value))) = Some((arg_name, arg_val)) {
-                    args.insert(name, value);
-                }
-            }
-            _ => unreachable!("Got something unexpected in a shortcode: {:?}", p),
-        }
+fn parse_shortcode_arg(pair: Pair<Rule>, command: &str) -> (String, tera::Value) {
+    let mut inner = pair.into_inner();
+    let key = inner.next().expect("argument key or positional value");
+    match key.as_rule() {
+        Rule::ident => (
+            key.as_str().into(),
+            parse_kwarg_value(inner.next().expect("named argument value")),
+        ),
+        Rule::string => (
+            command.into(),
+            tera::Value::String(replace_string_markers(key.as_str())),
+        ),
+        _ => unreachable!("Unexpected shortcode argument: {key:?}"),
     }
-    (name.unwrap(), tera::Value::Object(args))
 }
 
 pub(super) fn parse(specifier: &ModuleSpecifier, content: &str) -> Result<Vec<Shortcode>, Error> {
-    let mut shortcodes: Vec<Shortcode> = Vec::new();
     let mut pairs = ContentParser::parse(Rule::page, content)
         .map_err(|error| anyhow!("shortcode parsing failed in {specifier}: {error}"))?;
-
-    for p in pairs.next().unwrap().into_inner() {
-        match p.as_rule() {
-            Rule::inline_shortcode | Rule::ignored_inline_shortcode => {
-                let span = p.as_span();
-                let (name, args) = parse_shortcode_call(p);
-
-                match name.as_str() {
-                    "figure" => {
-                        handle_figure(name, args, &span, &mut shortcodes)?;
-                    }
-                    "relref" => {
-                        handle_relref(name, args, &span, specifier, &mut shortcodes)?;
-                    }
-                    _ => bail!("unsupported shortcode '{name}' in {specifier}"),
-                }
-            }
-            _ => {}
-        }
-    }
-
-    Ok(shortcodes)
+    pairs
+        .next()
+        .expect("parsed page")
+        .into_inner()
+        .filter(|pair| {
+            matches!(
+                pair.as_rule(),
+                Rule::inline_shortcode | Rule::ignored_inline_shortcode
+            )
+        })
+        .map(|pair| parse_shortcode(pair, specifier))
+        .collect()
 }
 
-fn handle_figure(
-    name: String,
-    value: tera::Value,
-    span: &Span,
-    shortcodes: &mut Vec<Shortcode>,
-) -> Result<(), Error> {
+fn parse_shortcode(pair: Pair<Rule>, specifier: &ModuleSpecifier) -> Result<Shortcode, Error> {
+    let span = pair.as_span();
+    let (name, args) = parse_shortcode_call(pair);
+    match name.as_str() {
+        "figure" => handle_figure(name, args, &span),
+        "relref" => handle_relref(name, args, &span, specifier),
+        _ => bail!("unsupported shortcode '{name}' in {specifier}"),
+    }
+}
+
+fn handle_figure(name: String, value: tera::Value, span: &Span) -> Result<Shortcode, Error> {
     let src = get_string("src", &value).context("figure shortcode requires a 'src' argument")?;
     let src = escape_attribute(src);
     let alt = get_string("alt", &value)
@@ -149,14 +104,13 @@ fn handle_figure(
         format!(r#"<img style="width:456px;margin-top:5px;margin-bottom:5px;" src="{src}"{alt}>"#)
     };
 
-    shortcodes.push(Shortcode {
+    Ok(Shortcode {
         name,
         args: value,
         span: span.start()..span.end(),
         body: Some(template),
         document_link: None,
-    });
-    Ok(())
+    })
 }
 
 fn escape_attribute(value: &str) -> String {
@@ -172,8 +126,7 @@ fn handle_relref(
     value: tera::Value,
     span: &Span,
     specifier: &ModuleSpecifier,
-    shortcodes: &mut Vec<Shortcode>,
-) -> Result<(), Error> {
+) -> Result<Shortcode, Error> {
     let path = specifier
         .to_file_path()
         .map_err(|_| anyhow!("relref source is not a file URL: {specifier}"))?;
@@ -193,14 +146,13 @@ fn handle_relref(
     };
     let template = format!("/notes/{}.html{fragment}", slugify!(&title));
     let document_link = metadata.id.map(|id| format!("id:{id}{fragment}"));
-    shortcodes.push(Shortcode {
+    Ok(Shortcode {
         name,
         args: value,
         span: span.start()..span.end(),
         body: Some(template),
         document_link,
-    });
-    Ok(())
+    })
 }
 
 fn replace_string_markers(input: &str) -> String {
@@ -251,4 +203,23 @@ fn extract_yaml(markdown: &str) -> Result<String, Box<dyn std::error::Error>> {
     }
 
     Ok(front_matter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcode_arguments_keep_literal_types_and_array_order() {
+        let uri = ModuleSpecifier::parse("file:///article.md").unwrap();
+        let shortcodes = parse(
+            &uri,
+            r#"{{< figure src="image.png" sizes=[2, 1.5, true, "wide"] >}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shortcodes[0].args["sizes"],
+            serde_json::json!([2, 1.5, true, "wide"])
+        );
+    }
 }

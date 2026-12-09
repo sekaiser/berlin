@@ -6,12 +6,15 @@ use anyhow::{Context, Error, bail};
 use berlin_core::DeploymentTarget;
 use serde::Deserialize;
 use std::fs;
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 pub(super) struct GitHubPages {
     repository: String,
+    git_url: String,
+    gh_program: PathBuf,
     workspace: TempDir,
 }
 
@@ -20,18 +23,16 @@ impl GitHubPages {
         let DeploymentTarget::GitHubPages { repository } = &release.manifest.destination;
         Ok(Self {
             repository: repository.clone(),
+            git_url: format!("https://github.com/{repository}.git"),
+            gh_program: "gh".into(),
             workspace: tempfile::tempdir()?,
         })
-    }
-
-    fn url(&self) -> String {
-        format!("https://github.com/{}.git", self.repository)
     }
 
     fn api<T: serde::de::DeserializeOwned>(&self, resource: &str) -> Result<T, Error> {
         let resource = format!("repos/{}{}", self.repository, resource);
         let response = run(
-            Command::new("gh").args([
+            Command::new(&self.gh_program).args([
                 "api",
                 "--hostname",
                 "github.com",
@@ -94,15 +95,7 @@ impl GitHubPages {
         release: &WebsiteRelease,
         parent: Option<String>,
     ) -> Result<Commit, Error> {
-        // Never check out existing remote files. The dedicated branch owns this tree.
-        let snapshot = tempfile::tempdir()?;
-        let copy = snapshot.path().join("site");
-        release::copy_site(&release.site(), &copy, &release.manifest.files)?;
-        for entry in fs::read_dir(&copy)? {
-            let entry = entry?;
-            fs::rename(entry.path(), self.workspace.path().join(entry.file_name()))?;
-        }
-        fs::remove_dir(copy)?;
+        self.install_snapshot(release)?;
         self.git(&["add", "--force", "--all", "--", "."])?;
         let tree = self.git(&["write-tree"])?;
         let message = format!("Berlin release {}", release.id);
@@ -114,8 +107,21 @@ impl GitHubPages {
         Ok(Commit { sha, parent })
     }
 
+    fn install_snapshot(&self, release: &WebsiteRelease) -> Result<(), Error> {
+        // Never check out existing remote files. The dedicated branch owns this tree.
+        let snapshot = tempfile::tempdir()?;
+        let copy = snapshot.path().join("site");
+        release::copy_site(&release.site(), &copy, &release.manifest.files)?;
+        for entry in fs::read_dir(&copy)? {
+            let entry = entry?;
+            fs::rename(entry.path(), self.workspace.path().join(entry.file_name()))?;
+        }
+        fs::remove_dir(copy)?;
+        Ok(())
+    }
+
     fn head(&self) -> Result<Option<String>, Error> {
-        let response = self.git(&["ls-remote", "--refs", &self.url(), "refs/heads/gh-pages"])?;
+        let response = self.git(&["ls-remote", "--refs", &self.git_url, "refs/heads/gh-pages"])?;
         parse_head(&response)
     }
 
@@ -183,7 +189,7 @@ impl PagesRemote for GitHubPages {
                 "--quiet",
                 "--no-tags",
                 "--depth=1",
-                &self.url(),
+                &self.git_url,
                 parent,
             ])?;
         }
@@ -191,7 +197,7 @@ impl PagesRemote for GitHubPages {
     }
 
     fn push(&mut self, commit: &Commit) -> Result<(), Error> {
-        self.push_to(commit, &self.url())
+        self.push_to(commit, &self.git_url)
     }
 
     fn observe(&mut self, commit: &Commit) -> Result<Observation, Error> {
@@ -248,16 +254,21 @@ fn run(command: &mut Command, operation: &str) -> Result<String, Error> {
         .stderr(stderr.reopen()?)
         .spawn()
         .with_context(|| format!("unable to {operation}; install Git/gh and authenticate gh"))?;
+    let status = wait_for_command(&mut child, operation)?;
+    if !status.success() {
+        // Do not persist subprocess diagnostics that might include credentials.
+        bail!(
+            "unable to {operation} ({status}); check gh auth status, Pages settings, and branch permissions"
+        );
+    }
+    Ok(fs::read_to_string(stdout.path())?)
+}
+
+fn wait_for_command(child: &mut Child, operation: &str) -> Result<ExitStatus, Error> {
     let timer = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                // Do not persist subprocess diagnostics that might include credentials.
-                bail!(
-                    "unable to {operation} ({status}); check gh auth status, Pages settings, and branch permissions"
-                );
-            }
-            return Ok(fs::read_to_string(stdout.path())?);
+            return Ok(status);
         }
         if timer.elapsed() >= Duration::from_secs(45) {
             let _ = child.kill();
@@ -335,15 +346,87 @@ mod tests {
         assert!(!message.contains("invalid-berlin-option"));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn git_snapshot_preserves_exact_bytes_and_reconstructs_the_same_commit() {
+    fn release_adapter_checks_pages_and_advances_a_local_branch_offline() {
+        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("remote.git");
+        let fixture_api = root.path().join("gh");
+        let release = fixture_release(&root);
+        let mut pages = GitHubPages::new(&release).unwrap();
+        pages.git_url = bare.to_str().unwrap().into();
+        pages.gh_program = fixture_api.clone();
+        let simulate = |default_branch, source_branch, url| {
+            fs::write(&fixture_api, format!(
+                r#"#!/bin/sh
+[ "$1" = api ] && [ "$5" = GET ] || exit 1
+for resource; do :; done
+case "$resource" in
+  repos/owner/site) printf '%s' '{{"default_branch":"{default_branch}"}}' ;;
+  repos/owner/site/pages) printf '%s' '{{"source":{{"branch":"{source_branch}","path":"/"}},"html_url":"{url}","build_type":"legacy"}}' ;;
+  repos/owner/site/pages/builds/latest) printf '%s' '{{"status":"built","commit":"stale"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            )).unwrap();
+            fs::set_permissions(&fixture_api, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        simulate("gh-pages", "gh-pages", "https://example.com");
+        assert!(
+            pages
+                .preflight(&release)
+                .unwrap_err()
+                .to_string()
+                .contains("default branch")
+        );
+        simulate("main", "main", "https://example.com");
+        assert!(
+            pages
+                .preflight(&release)
+                .unwrap_err()
+                .to_string()
+                .contains("configure Pages")
+        );
+        simulate("main", "gh-pages", "https://other.example");
+        assert!(
+            pages
+                .preflight(&release)
+                .unwrap_err()
+                .to_string()
+                .contains("reviewed release URL")
+        );
+        simulate("main", "gh-pages", "https://example.com");
+        pages.preflight(&release).unwrap();
+        pages
+            .git(&[
+                "init",
+                "--bare",
+                "--quiet",
+                "--object-format=sha1",
+                &pages.git_url,
+            ])
+            .unwrap();
+        let commit = pages.prepare(&release).unwrap();
+        assert_eq!(pages.observe(&commit).unwrap(), Observation::AtParent);
+        pages.push(&commit).unwrap();
+        assert_eq!(pages.observe(&commit).unwrap(), Observation::Uploaded);
+
+        let mut next = GitHubPages::new(&release).unwrap();
+        next.git_url = pages.git_url;
+        next.gh_program = pages.gh_program;
+        let successor = next.prepare(&release).unwrap();
+        assert_eq!(successor.parent, Some(commit.sha));
+        assert_eq!(next.observe(&successor).unwrap(), Observation::AtParent);
+    }
+
+    fn fixture_release(root: &TempDir) -> WebsiteRelease {
         fs::create_dir(root.path().join("site")).unwrap();
         fs::write(root.path().join("site/index.html"), "Hello\r\nworld\n").unwrap();
         fs::write(root.path().join("site/.nojekyll"), "").unwrap();
         // Even a name matching an internal staging convention is ordinary content.
         fs::write(root.path().join("site/snapshot"), "asset").unwrap();
-        let release = WebsiteRelease {
+        WebsiteRelease {
             id: "1".repeat(64),
             directory: root.path().to_owned(),
             manifest: Manifest {
@@ -359,7 +442,13 @@ mod tests {
                 files: release::inventory(&root.path().join("site")).unwrap(),
                 documents: None,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn git_snapshot_preserves_exact_bytes_and_reconstructs_the_same_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let release = fixture_release(&root);
         let mut commits = Vec::new();
         for _ in 0..2 {
             let remote = GitHubPages::new(&release).unwrap();
@@ -398,6 +487,8 @@ mod tests {
     fn git_push_preserves_history_and_rejects_a_stale_parent() {
         let remote = GitHubPages {
             repository: "unused/local-test".into(),
+            git_url: "unused".into(),
+            gh_program: "gh".into(),
             workspace: tempfile::tempdir().unwrap(),
         };
         let bare = tempfile::tempdir().unwrap();

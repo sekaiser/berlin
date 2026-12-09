@@ -115,7 +115,7 @@ where
 }
 
 fn heading_id(content: &[Inline]) -> String {
-    let text = inline_plain_text(content).to_lowercase();
+    let text = berlin_document::plain_text(content).to_lowercase();
     let mut id = String::new();
     let mut needs_separator = false;
     for character in text.chars() {
@@ -132,28 +132,6 @@ fn heading_id(content: &[Inline]) -> String {
     if id.is_empty() { "section".into() } else { id }
 }
 
-fn inline_plain_text(inlines: &[Inline]) -> String {
-    let mut output = String::new();
-    for inline in inlines {
-        match inline {
-            Inline::Math { tex } => output.push_str(tex),
-            Inline::Text { value } | Inline::Code { value } => output.push_str(value),
-            Inline::Emphasis { content }
-            | Inline::Strong { content }
-            | Inline::Strikethrough { content }
-            | Inline::CrossReference { content, .. }
-            | Inline::Link { content, .. } => output.push_str(&inline_plain_text(content)),
-            Inline::DocumentLink(link) => output.push_str(&inline_plain_text(&link.content)),
-            Inline::Image { description, .. } => {
-                output.push_str(&inline_plain_text(description));
-            }
-            Inline::SoftBreak | Inline::LineBreak => output.push(' '),
-            Inline::Html { .. } | Inline::FootnoteReference { .. } => {}
-        }
-    }
-    output
-}
-
 fn blocks_from_children<'a>(node: &'a AstNode<'a>) -> Result<Vec<Block>, String> {
     let blocks = node
         .children()
@@ -163,25 +141,43 @@ fn blocks_from_children<'a>(node: &'a AstNode<'a>) -> Result<Vec<Block>, String>
 }
 
 fn blocks_from_node<'a>(node: &'a AstNode<'a>) -> Result<Vec<Block>, String> {
-    Ok(match &node.data.borrow().value {
-        NodeValue::FrontMatter(_) => Vec::new(),
-        NodeValue::Paragraph => paragraph_blocks(node),
-        NodeValue::Heading(heading) => vec![heading_block(node, heading.level)],
-        NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => vec![block_quote(node)?],
-        NodeValue::List(list) => vec![list_block(node, list)?],
-        NodeValue::CodeBlock(code) if code.info.trim() == "math" => vec![Block::Math {
-            tex: code.literal.clone(),
-        }],
-        NodeValue::CodeBlock(code) => vec![crate::code::from_node(code)?],
-        NodeValue::HtmlBlock(html) => vec![Block::Html {
+    let data = node.data.borrow();
+    match &data.value {
+        NodeValue::Paragraph => Ok(paragraph_blocks(node)),
+        NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => {
+            block_quote(node).map(|block| vec![block])
+        }
+        value if is_transparent_container(value) => blocks_from_children(node),
+        value => block_from_node(node, value).map(|block| block.into_iter().collect()),
+    }
+}
+
+fn block_from_node<'a>(node: &'a AstNode<'a>, value: &NodeValue) -> Result<Option<Block>, String> {
+    let block = match value {
+        NodeValue::Heading(heading) => heading_block(node, heading.level),
+        NodeValue::List(list) => return list_block(node, list).map(Some),
+        NodeValue::CodeBlock(code) => return code_block(code).map(Some),
+        NodeValue::HtmlBlock(html) => Block::Html {
             value: html.literal.clone(),
-        }],
-        NodeValue::Table(table) => vec![table_block(node, table)],
-        NodeValue::ThematicBreak => vec![Block::ThematicBreak],
-        NodeValue::FootnoteDefinition(footnote) => vec![footnote_definition(node, footnote)?],
-        value if is_transparent_container(value) => blocks_from_children(node)?,
-        _ => Vec::new(),
-    })
+        },
+        NodeValue::Table(table) => table_block(node, table),
+        NodeValue::ThematicBreak => Block::ThematicBreak,
+        NodeValue::FootnoteDefinition(footnote) => {
+            return footnote_definition(node, footnote).map(Some);
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(block))
+}
+
+fn code_block(code: &comrak::nodes::NodeCodeBlock) -> Result<Block, String> {
+    if code.info.trim() == "math" {
+        Ok(Block::Math {
+            tex: code.literal.clone(),
+        })
+    } else {
+        crate::code::from_node(code)
+    }
 }
 
 fn paragraph_blocks<'a>(node: &'a AstNode<'a>) -> Vec<Block> {
@@ -320,41 +316,53 @@ pub(super) fn inline_fragment(source: &str) -> Vec<Inline> {
 }
 
 fn inline_from_node<'a>(node: &'a AstNode<'a>) -> Vec<Inline> {
-    match &node.data.borrow().value {
-        NodeValue::Math(math) => vec![Inline::Math {
-            tex: math.literal.clone(),
-        }],
-        NodeValue::Text(value) => vec![Inline::Text {
-            value: value.to_string(),
-        }],
-        NodeValue::Emph => vec![Inline::Emphasis {
+    let data = node.data.borrow();
+    if let Some(leaf) = inline_leaf(&data.value) {
+        return vec![leaf];
+    }
+    let container = match &data.value {
+        NodeValue::Emph => Inline::Emphasis {
             content: inlines_from_children(node),
-        }],
-        NodeValue::Strong => vec![Inline::Strong {
+        },
+        NodeValue::Strong => Inline::Strong {
             content: inlines_from_children(node),
-        }],
-        NodeValue::Strikethrough => vec![Inline::Strikethrough {
+        },
+        NodeValue::Strikethrough => Inline::Strikethrough {
             content: inlines_from_children(node),
-        }],
-        NodeValue::Code(code) => vec![Inline::Code {
-            value: code.literal.clone(),
-        }],
-        NodeValue::Link(link) => vec![link_from_node(node, link)],
-        NodeValue::Image(image) => vec![Inline::Image {
+        },
+        NodeValue::Link(link) => link_from_node(node, link),
+        NodeValue::Image(image) => Inline::Image {
             source: image.url.clone(),
             title: nonempty(&image.title),
             description: inlines_from_children(node),
-        }],
-        NodeValue::HtmlInline(value) | NodeValue::Raw(value) => vec![Inline::Html {
+        },
+        _ => return inlines_from_children(node),
+    };
+    vec![container]
+}
+
+fn inline_leaf(value: &NodeValue) -> Option<Inline> {
+    let leaf = match value {
+        NodeValue::Math(math) => Inline::Math {
+            tex: math.literal.clone(),
+        },
+        NodeValue::Text(value) => Inline::Text {
+            value: value.to_string(),
+        },
+        NodeValue::Code(code) => Inline::Code {
+            value: code.literal.clone(),
+        },
+        NodeValue::HtmlInline(value) | NodeValue::Raw(value) => Inline::Html {
             value: value.clone(),
-        }],
-        NodeValue::SoftBreak => vec![Inline::SoftBreak],
-        NodeValue::LineBreak => vec![Inline::LineBreak],
-        NodeValue::FootnoteReference(reference) => vec![Inline::FootnoteReference {
+        },
+        NodeValue::SoftBreak => Inline::SoftBreak,
+        NodeValue::LineBreak => Inline::LineBreak,
+        NodeValue::FootnoteReference(reference) => Inline::FootnoteReference {
             name: reference.name.clone(),
-        }],
-        _ => inlines_from_children(node),
-    }
+        },
+        _ => return None,
+    };
+    Some(leaf)
 }
 
 fn link_from_node<'a>(node: &'a AstNode<'a>, link: &comrak::nodes::NodeLink) -> Inline {
@@ -384,59 +392,36 @@ fn link_from_node<'a>(node: &'a AstNode<'a>, link: &comrak::nodes::NodeLink) -> 
 
 /// Generated occurrence anchors are rebuilt with backlinks, after caption parsing.
 pub(super) fn assign_reference_anchors(blocks: &mut [Block]) {
-    fn inlines(content: &mut [Inline], next: &mut usize) {
-        for inline in content {
-            match inline {
-                Inline::DocumentLink(link) => {
-                    *next += 1;
-                    link.anchor.0 = format!("bln-ref-{next}");
-                }
-                Inline::Emphasis { content }
-                | Inline::Strong { content }
-                | Inline::Strikethrough { content }
-                | Inline::CrossReference { content, .. }
-                | Inline::Link { content, .. } => inlines(content, next),
-                _ => {}
-            }
-        }
-    }
-    fn visit(blocks: &mut [Block], next: &mut usize) {
-        for block in blocks {
-            match block {
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
-                    inlines(content, next)
-                }
-                Block::Section { title, blocks, .. } => {
-                    inlines(title, next);
-                    visit(blocks, next);
-                }
-                Block::Component { blocks, .. }
-                | Block::BlockQuote { blocks }
-                | Block::FootnoteDefinition { blocks, .. } => visit(blocks, next),
-                Block::List(list) => {
-                    for item in &mut list.items {
-                        visit(&mut item.blocks, next);
-                    }
-                }
-                Block::Table(table) => {
-                    for row in &mut table.rows {
-                        for cell in &mut row.cells {
-                            inlines(cell, next);
-                        }
-                    }
-                }
-                Block::Code(code) => {
-                    if let Some(caption) = &mut code.caption {
-                        inlines(caption, next);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    visit(blocks, &mut 0);
+    anchor_document_links(blocks, &mut 0);
 }
 
+fn anchor_document_links(blocks: &mut [Block], next: &mut usize) {
+    for block in blocks {
+        for passage in block.inline_passages_mut() {
+            anchor_inline_links(passage, next);
+        }
+        for children in block.child_blocks_mut() {
+            anchor_document_links(children, next);
+        }
+    }
+}
+
+fn anchor_inline_links(content: &mut [Inline], next: &mut usize) {
+    for inline in content {
+        match inline {
+            Inline::DocumentLink(link) => {
+                *next += 1;
+                link.anchor.0 = format!("bln-ref-{next}");
+            }
+            Inline::Emphasis { content }
+            | Inline::Strong { content }
+            | Inline::Strikethrough { content }
+            | Inline::CrossReference { content, .. }
+            | Inline::Link { content, .. } => anchor_inline_links(content, next),
+            _ => {}
+        }
+    }
+}
 fn take_heading_id(content: &mut [Inline]) -> Option<String> {
     for inline in content.iter_mut().rev() {
         let Inline::Text { value } = inline else {

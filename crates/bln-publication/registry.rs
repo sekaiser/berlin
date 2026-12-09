@@ -122,35 +122,11 @@ impl RegistryBuilder {
             ));
         }
         for (name, property) in &schema.properties {
-            crate::model::identifier(name)?;
-            if ["props", "publication", "site", "view", "slots", "key"].contains(&name.as_str()) {
-                return Err(Diagnostic::new(
-                    Code::InvalidProperty,
-                    Stage::Construction,
-                    format!("reserved property '{name}'"),
-                ));
-            }
-            if let Some(default) = &property.default
-                && !property.kind.accepts(default)
-            {
-                return Err(Diagnostic::new(
-                    Code::InvalidProperty,
-                    Stage::Construction,
-                    format!("invalid default for '{name}'"),
-                ));
-            }
+            validate_property_schema(name, property)?;
         }
+        let limits = PublicationLimits::default();
         for (name, slot) in &schema.slots {
-            crate::model::identifier(name)?;
-            if slot.minimum > slot.maximum
-                || slot.maximum > PublicationLimits::default().occurrences
-            {
-                return Err(Diagnostic::new(
-                    Code::InvalidProperty,
-                    Stage::Construction,
-                    format!("invalid cardinality for slot '{name}'"),
-                ));
-            }
+            validate_slot_schema(name, slot, &limits)?;
         }
         self.schemas.insert(schema.key.clone(), schema);
         Ok(())
@@ -160,6 +136,39 @@ impl RegistryBuilder {
             schemas: self.schemas,
         }
     }
+}
+
+fn validate_property_schema(name: &str, property: &PropertySchema) -> Result<()> {
+    crate::model::identifier(name)?;
+    if ["props", "publication", "site", "view", "slots", "key"].contains(&name) {
+        return Err(Diagnostic::new(
+            Code::InvalidProperty,
+            Stage::Construction,
+            format!("reserved property '{name}'"),
+        ));
+    }
+    if let Some(default) = &property.default
+        && !property.kind.accepts(default)
+    {
+        return Err(Diagnostic::new(
+            Code::InvalidProperty,
+            Stage::Construction,
+            format!("invalid default for '{name}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_slot_schema(name: &str, slot: &SlotSchema, limits: &PublicationLimits) -> Result<()> {
+    crate::model::identifier(name)?;
+    if slot.minimum > slot.maximum || slot.maximum > limits.occurrences {
+        return Err(Diagnostic::new(
+            Code::InvalidProperty,
+            Stage::Construction,
+            format!("invalid cardinality for slot '{name}'"),
+        ));
+    }
+    Ok(())
 }
 
 impl ComponentRegistry {
@@ -248,74 +257,8 @@ impl ComponentRegistry {
         slots: &BTreeMap<String, usize>,
     ) -> Result<()> {
         let schema = self.schema(component)?;
-        for name in properties.keys() {
-            if !schema.properties.contains_key(name) {
-                return Err(Diagnostic::new(
-                    Code::UnknownProperty,
-                    Stage::Construction,
-                    format!("unknown property '{name}' for {component}"),
-                ));
-            }
-        }
-        for (name, property) in &schema.properties {
-            match properties.get(name) {
-                Some(value) if !property.kind.accepts(value) => {
-                    return Err(Diagnostic::new(
-                        Code::InvalidProperty,
-                        Stage::Construction,
-                        format!("property '{name}' requires {:?}", property.kind),
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    properties.insert(
-                        name.clone(),
-                        property.default.clone().ok_or_else(|| {
-                            Diagnostic::new(
-                                Code::MissingProperty,
-                                Stage::Construction,
-                                format!("missing property '{name}'"),
-                            )
-                        })?,
-                    );
-                }
-            }
-        }
-        for name in slots.keys() {
-            if !schema.slots.contains_key(name) {
-                return Err(Diagnostic::new(
-                    Code::UnknownSlot,
-                    Stage::Construction,
-                    format!("unknown slot '{name}'"),
-                ));
-            }
-        }
-        for (name, slot) in &schema.slots {
-            let count = slots.get(name).copied();
-            if count.is_none() && slot.minimum > 0 {
-                return Err(Diagnostic::new(
-                    Code::MissingSlot,
-                    Stage::Construction,
-                    format!("missing slot '{name}'"),
-                ));
-            }
-            let count = count.unwrap_or_default();
-            if count < slot.minimum {
-                return Err(Diagnostic::new(
-                    Code::EmptySlot,
-                    Stage::Construction,
-                    format!("slot '{name}' needs at least {} children", slot.minimum),
-                ));
-            }
-            if count > slot.maximum {
-                return Err(Diagnostic::new(
-                    Code::ResourceLimit,
-                    Stage::Construction,
-                    format!("slot '{name}' exceeds {} children", slot.maximum),
-                ));
-            }
-        }
-        Ok(())
+        normalize_properties(component, schema, properties)?;
+        validate_slot_counts(schema, slots)
     }
 
     pub fn validate_channel(
@@ -369,29 +312,21 @@ impl ComponentRegistry {
                 format!("semantic component '{name}' has no portable interpretation"),
             ));
         }
-        let mut call = ComponentCall::new(name.parse()?);
-        for (key, value) in properties {
-            let value = match value {
-                berlin_document::PropertyValue::Text(text) => Property::Text(text.clone()),
-                berlin_document::PropertyValue::Boolean(b) => Property::Boolean(*b),
-                berlin_document::PropertyValue::Integer(i) => Property::Integer(*i),
-                berlin_document::PropertyValue::List(_) => {
-                    return Err(Diagnostic::new(
-                        Code::InvalidProperty,
-                        Stage::Construction,
-                        "callout properties do not accept lists",
-                    ));
-                }
-            };
-            call.properties.insert(key.clone(), value);
-        }
-        // Validate scalar schema without manufacturing a new semantic AST.
-        let schema = self.schema(&call.component)?;
-        let mut scalar = schema.clone();
-        scalar.slots.clear();
-        let mut builder = RegistryBuilder::default();
-        builder.register_schema(scalar)?;
-        builder.finish().normalize_call(&mut call)?;
+        self.validate_callout(name, properties, blocks)
+    }
+
+    fn validate_callout(
+        &self,
+        name: &str,
+        properties: &BTreeMap<String, berlin_document::PropertyValue>,
+        blocks: &[berlin_document::Block],
+    ) -> Result<()> {
+        let component = name.parse()?;
+        let mut scalar = properties
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), semantic_callout_property(value)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        normalize_properties(&component, self.schema(&component)?, &mut scalar)?;
         if blocks.is_empty() {
             return Err(Diagnostic::new(
                 Code::EmptySlot,
@@ -400,5 +335,129 @@ impl ComponentRegistry {
             ));
         }
         Ok(())
+    }
+}
+
+fn semantic_callout_property(value: &berlin_document::PropertyValue) -> Result<Property> {
+    Ok(match value {
+        berlin_document::PropertyValue::Text(text) => Property::Text(text.clone()),
+        berlin_document::PropertyValue::Boolean(value) => Property::Boolean(*value),
+        berlin_document::PropertyValue::Integer(value) => Property::Integer(*value),
+        berlin_document::PropertyValue::List(_) => {
+            return Err(Diagnostic::new(
+                Code::InvalidProperty,
+                Stage::Construction,
+                "callout properties do not accept lists",
+            ));
+        }
+    })
+}
+
+fn normalize_properties(
+    component: &ComponentKey,
+    schema: &ComponentSchema,
+    properties: &mut BTreeMap<String, Property>,
+) -> Result<()> {
+    for name in properties.keys() {
+        if !schema.properties.contains_key(name) {
+            return Err(Diagnostic::new(
+                Code::UnknownProperty,
+                Stage::Construction,
+                format!("unknown property '{name}' for {component}"),
+            ));
+        }
+    }
+    for (name, property) in &schema.properties {
+        match properties.get(name) {
+            Some(value) if !property.kind.accepts(value) => {
+                return Err(Diagnostic::new(
+                    Code::InvalidProperty,
+                    Stage::Construction,
+                    format!("property '{name}' requires {:?}", property.kind),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                properties.insert(
+                    name.clone(),
+                    property.default.clone().ok_or_else(|| {
+                        Diagnostic::new(
+                            Code::MissingProperty,
+                            Stage::Construction,
+                            format!("missing property '{name}'"),
+                        )
+                    })?,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_slot_counts(schema: &ComponentSchema, slots: &BTreeMap<String, usize>) -> Result<()> {
+    for name in slots.keys() {
+        if !schema.slots.contains_key(name) {
+            return Err(Diagnostic::new(
+                Code::UnknownSlot,
+                Stage::Construction,
+                format!("unknown slot '{name}'"),
+            ));
+        }
+    }
+    for (name, slot) in &schema.slots {
+        let count = slots.get(name).copied();
+        if count.is_none() && slot.minimum > 0 {
+            return Err(Diagnostic::new(
+                Code::MissingSlot,
+                Stage::Construction,
+                format!("missing slot '{name}'"),
+            ));
+        }
+        let count = count.unwrap_or_default();
+        if count < slot.minimum {
+            return Err(Diagnostic::new(
+                Code::EmptySlot,
+                Stage::Construction,
+                format!("slot '{name}' needs at least {} children", slot.minimum),
+            ));
+        }
+        if count > slot.maximum {
+            return Err(Diagnostic::new(
+                Code::ResourceLimit,
+                Stage::Construction,
+                format!("slot '{name}' exceeds {} children", slot.maximum),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod semantic_callout_tests {
+    use super::*;
+    use berlin_document::{Block, PropertyValue};
+
+    #[test]
+    fn callout_properties_follow_their_schema_for_every_source_value_kind() {
+        let registry = ComponentRegistry::builtins();
+        let children = [Block::ThematicBreak];
+        for value in [
+            PropertyValue::Integer(1),
+            PropertyValue::Boolean(true),
+            PropertyValue::List(vec![]),
+        ] {
+            let properties = BTreeMap::from([("kind".into(), value)]);
+            assert_eq!(
+                registry
+                    .validate_semantic_component("berlin.callout@1", &properties, &children)
+                    .unwrap_err()
+                    .code,
+                Code::InvalidProperty,
+            );
+        }
+        let properties = BTreeMap::from([("kind".into(), PropertyValue::Text("note".into()))]);
+        registry
+            .validate_semantic_component("berlin.callout@1", &properties, &children)
+            .unwrap();
     }
 }

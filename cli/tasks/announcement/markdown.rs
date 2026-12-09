@@ -29,160 +29,7 @@ impl Edition<'_> {
     fn blocks(&mut self, blocks: &[Block]) -> Result<String, Error> {
         let mut out = String::new();
         for block in blocks {
-            let text = match block {
-                Block::Paragraph { content } => self.inlines(content)?,
-                Block::Heading { level, id, content } => {
-                    let anchor = id
-                        .as_ref()
-                        .map(|id| {
-                            format!(
-                                "<a id=\"{}\"></a>\n\n",
-                                html_escape::encode_double_quoted_attribute(id)
-                            )
-                        })
-                        .unwrap_or_default();
-                    format!(
-                        "{anchor}{} {}",
-                        "#".repeat((*level).clamp(1, 6) as usize),
-                        self.inlines(content)?
-                    )
-                }
-                Block::Code(code) => {
-                    let fence = "`".repeat(
-                        code.value
-                            .split('\n')
-                            .map(|l| l.chars().take_while(|&c| c == '`').count())
-                            .max()
-                            .unwrap_or(0)
-                            .max(2)
-                            + 1,
-                    );
-                    let language = code.language.as_deref().unwrap_or("");
-                    if language.contains(['\n', '\r', '`']) {
-                        bail!("invalid code language");
-                    }
-                    let caption = code
-                        .caption
-                        .as_ref()
-                        .map(|c| self.inlines(c))
-                        .transpose()?
-                        .unwrap_or_default();
-                    format!(
-                        "{caption}\n\n{fence}{language}\n{}\n{fence}",
-                        code.value.trim_end_matches('\n')
-                    )
-                }
-                Block::BlockQuote { blocks } => self
-                    .blocks(blocks)?
-                    .lines()
-                    .map(|l| format!("> {l}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                Block::List(list) => {
-                    let mut items = Vec::new();
-                    for (index, item) in list.items.iter().enumerate() {
-                        let prefix = if list.ordered {
-                            format!("{}. ", list.start.unwrap_or(1) + index)
-                        } else {
-                            "- ".into()
-                        };
-                        let checked = item
-                            .checked
-                            .map(|v| if v { "[x] " } else { "[ ] " })
-                            .unwrap_or("");
-                        let body = self.blocks(&item.blocks)?;
-                        let mut lines = body.lines();
-                        let first = lines.next().unwrap_or("");
-                        let rest = lines
-                            .map(|l| format!("{}{}", " ".repeat(prefix.len()), l))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        items.push(format!(
-                            "{prefix}{checked}{first}{}",
-                            if rest.is_empty() {
-                                String::new()
-                            } else {
-                                format!("\n{rest}")
-                            }
-                        ));
-                    }
-                    items.join("\n")
-                }
-                Block::Figure(figure) => {
-                    let alt = figure.alt.as_deref().unwrap_or("");
-                    let caption = figure
-                        .caption
-                        .as_deref()
-                        .map(plain_html)
-                        .transpose()?
-                        .unwrap_or_default();
-                    format!(
-                        "![{}](<{}>)\n\n{}",
-                        escape(alt),
-                        self.url(&figure.source)?,
-                        escape(&caption)
-                    )
-                }
-                Block::Table(table) => {
-                    let mut rows = Vec::new();
-                    for (i, row) in table.rows.iter().enumerate() {
-                        let cells = row
-                            .cells
-                            .iter()
-                            .map(|c| {
-                                self.inlines(c)
-                                    .map(|v| table_cell(&v).replace('\n', "<br>"))
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        rows.push(format!("| {} |", cells.join(" | ")));
-                        if i == 0 {
-                            rows.push(format!("| {} |", vec!["---"; cells.len()].join(" | ")));
-                        }
-                    }
-                    rows.join("\n")
-                }
-                Block::FootnoteDefinition { name, blocks } => format!(
-                    "[^{}]: {}",
-                    name,
-                    self.blocks(blocks)?.replace('\n', "\n    ")
-                ),
-                Block::ThematicBreak => "---".into(),
-                Block::Math { tex } => {
-                    self.warnings.push(
-                        "Display mathematics retained as TeX; review platform rendering.".into(),
-                    );
-                    format!("$$\n{tex}\n$$")
-                }
-                Block::Equation(equation) => {
-                    self.warnings.push(
-                        "Numbered equation retained as TeX; review platform rendering.".into(),
-                    );
-                    format!(
-                        "<a id=\"{}\"></a>\n\n$$\n{}\n$$\n\n({})",
-                        html_escape::encode_double_quoted_attribute(equation.id.0.as_str()),
-                        equation.tex,
-                        equation.number
-                    )
-                }
-                Block::Html { value } => self.html(value)?,
-                Block::Section {
-                    id,
-                    level,
-                    title,
-                    blocks,
-                    ..
-                } => format!(
-                    "<a id=\"{}\"></a>\n\n{} {}\n\n{}",
-                    html_escape::encode_double_quoted_attribute(id.0.as_str()),
-                    "#".repeat((*level).clamp(1, 6) as usize),
-                    self.inlines(title)?,
-                    self.blocks(blocks)?
-                ),
-                Block::Component { name, blocks, .. } => {
-                    self.warnings.push(format!("Component '{name}' exported as static content; review the original for interaction."));
-                    self.blocks(blocks)?
-                }
-            };
+            let text = self.block(block)?;
             if !text.trim().is_empty() {
                 if out.len() + text.len() + 2 > 2 * 1024 * 1024 {
                     bail!("Markdown edition exceeds 2 MiB");
@@ -195,6 +42,195 @@ impl Edition<'_> {
         }
         Ok(out)
     }
+    fn block(&mut self, value: &Block) -> Result<String, Error> {
+        Ok(match value {
+            Block::BlockQuote { blocks } => self
+                .blocks(blocks)?
+                .lines()
+                .map(|l| format!("> {l}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Block::FootnoteDefinition { name, blocks } => format!(
+                "[^{}]: {}",
+                name,
+                self.blocks(blocks)?.replace('\n', "\n    ")
+            ),
+            Block::Section {
+                id,
+                level,
+                title,
+                blocks,
+                ..
+            } => format!(
+                "<a id=\"{}\"></a>\n\n{} {}\n\n{}",
+                html_escape::encode_double_quoted_attribute(id.0.as_str()),
+                "#".repeat((*level).clamp(1, 6) as usize),
+                self.inlines(title)?,
+                self.blocks(blocks)?
+            ),
+            Block::Component { name, blocks, .. } => {
+                self.warnings.push(format!("Component '{name}' exported as static content; review the original for interaction."));
+                self.blocks(blocks)?
+            }
+            Block::Paragraph { .. }
+            | Block::Heading { .. }
+            | Block::Code(_)
+            | Block::List(_)
+            | Block::Figure(_)
+            | Block::Table(_)
+            | Block::ThematicBreak
+            | Block::Math { .. }
+            | Block::Equation(_)
+            | Block::Html { .. } => self.leaf(value)?,
+        })
+    }
+
+    fn leaf(&mut self, value: &Block) -> Result<String, Error> {
+        match value {
+            Block::Paragraph { content } => self.inlines(content),
+            Block::Heading { level, id, content } => {
+                let anchor = id
+                    .as_ref()
+                    .map(|id| {
+                        format!(
+                            "<a id=\"{}\"></a>\n\n",
+                            html_escape::encode_double_quoted_attribute(id)
+                        )
+                    })
+                    .unwrap_or_default();
+                self.inlines(content).map(|body| {
+                    format!(
+                        "{anchor}{} {body}",
+                        "#".repeat((*level).clamp(1, 6) as usize)
+                    )
+                })
+            }
+            Block::Code(code) => self.code(code),
+            Block::List(list) => self.list(list),
+            Block::Figure(figure) => self.figure(figure),
+            Block::Table(table) => self.table(table),
+            Block::ThematicBreak | Block::Math { .. } | Block::Equation(_) | Block::Html { .. } => {
+                self.annotated_block(value)
+            }
+            _ => unreachable!("container blocks are handled before their leaves"),
+        }
+    }
+
+    fn annotated_block(&mut self, value: &Block) -> Result<String, Error> {
+        Ok(match value {
+            Block::ThematicBreak => "---".into(),
+            Block::Math { tex } => {
+                self.warnings
+                    .push("Display mathematics retained as TeX; review platform rendering.".into());
+                format!("$$\n{tex}\n$$")
+            }
+            Block::Equation(equation) => {
+                self.warnings
+                    .push("Numbered equation retained as TeX; review platform rendering.".into());
+                format!(
+                    "<a id=\"{}\"></a>\n\n$$\n{}\n$$\n\n({})",
+                    html_escape::encode_double_quoted_attribute(equation.id.0.as_str()),
+                    equation.tex,
+                    equation.number
+                )
+            }
+            Block::Html { value } => self.html(value)?,
+            _ => unreachable!("ordinary Markdown blocks are handled separately"),
+        })
+    }
+
+    fn code(&mut self, code: &berlin_document::CodeBlock) -> Result<String, Error> {
+        let fence = "`".repeat(
+            code.value
+                .split('\n')
+                .map(|l| l.chars().take_while(|&c| c == '`').count())
+                .max()
+                .unwrap_or(0)
+                .max(2)
+                + 1,
+        );
+        let language = code.language.as_deref().unwrap_or("");
+        if language.contains(['\n', '\r', '`']) {
+            bail!("invalid code language");
+        }
+        let caption = code
+            .caption
+            .as_ref()
+            .map(|c| self.inlines(c))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(format!(
+            "{caption}\n\n{fence}{language}\n{}\n{fence}",
+            code.value.trim_end_matches('\n')
+        ))
+    }
+
+    fn list(&mut self, list: &berlin_document::List) -> Result<String, Error> {
+        let mut items = Vec::new();
+        for (index, item) in list.items.iter().enumerate() {
+            let prefix = if list.ordered {
+                format!("{}. ", list.start.unwrap_or(1) + index)
+            } else {
+                "- ".into()
+            };
+            let checked = item
+                .checked
+                .map(|v| if v { "[x] " } else { "[ ] " })
+                .unwrap_or("");
+            let body = self.blocks(&item.blocks)?;
+            let mut lines = body.lines();
+            let first = lines.next().unwrap_or("");
+            let rest = lines
+                .map(|l| format!("{}{}", " ".repeat(prefix.len()), l))
+                .collect::<Vec<_>>()
+                .join("\n");
+            items.push(format!(
+                "{prefix}{checked}{first}{}",
+                if rest.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{rest}")
+                }
+            ));
+        }
+        Ok(items.join("\n"))
+    }
+
+    fn figure(&mut self, figure: &berlin_document::Figure) -> Result<String, Error> {
+        let alt = figure.alt.as_deref().unwrap_or("");
+        let caption = figure
+            .caption
+            .as_deref()
+            .map(plain_html)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(format!(
+            "![{}](<{}>)\n\n{}",
+            escape(alt),
+            self.url(&figure.source)?,
+            escape(&caption)
+        ))
+    }
+
+    fn table(&mut self, table: &berlin_document::Table) -> Result<String, Error> {
+        let mut rows = Vec::new();
+        for (i, row) in table.rows.iter().enumerate() {
+            let cells = row
+                .cells
+                .iter()
+                .map(|c| {
+                    self.inlines(c)
+                        .map(|v| table_cell(&v).replace('\n', "<br>"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.push(format!("| {} |", cells.join(" | ")));
+            if i == 0 {
+                rows.push(format!("| {} |", vec!["---"; cells.len()].join(" | ")));
+            }
+        }
+        Ok(rows.join("\n"))
+    }
+
     fn html(&mut self, value: &str) -> Result<String, Error> {
         if [
             "<img", "<svg", "<iframe", "<video", "<audio", "<object", "<script",
@@ -217,53 +253,93 @@ impl Edition<'_> {
     fn inlines(&mut self, values: &[Inline]) -> Result<String, Error> {
         let mut out = String::new();
         for value in values {
-            out.push_str(&match value {
-                Inline::Text { value } => escape(value),
-                Inline::Code { value } => {
-                    let fence = "`".repeat(value.split('`').count());
-                    format!("{fence} {value} {fence}")
-                }
-                Inline::Emphasis { content } => format!("*{}*", self.inlines(content)?),
-                Inline::Strong { content } => format!("**{}**", self.inlines(content)?),
-                Inline::Strikethrough { content } => format!("~~{}~~", self.inlines(content)?),
-                Inline::Link {
-                    destination,
-                    content,
-                    ..
-                } => format!("[{}](<{}>)", self.inlines(content)?, self.url(destination)?),
-                Inline::Image {
-                    source,
-                    description,
-                    ..
-                } => format!("![{}](<{}>)", self.inlines(description)?, self.url(source)?),
-                Inline::DocumentLink(link) => {
-                    let url = self.documents.get(&link.target).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "unpublished or unresolved linked document: {}",
-                            link.target.0
-                        )
-                    })?;
-                    {
-                        let mut destination = Url::parse(url)?;
-                        destination.set_fragment(link.fragment.as_deref());
-                        format!("[{}](<{}>)", self.inlines(&link.content)?, destination)
-                    }
-                }
-                Inline::CrossReference { target, content } => {
-                    let mut url = self.original.clone();
-                    url.set_fragment(Some(target.0.as_str()));
-                    format!("[{}](<{}>)", self.inlines(content)?, url)
-                }
-                Inline::Math { tex } => format!("${tex}$"),
-                Inline::Html { value } => self.html(value)?,
-                Inline::SoftBreak => "\n".into(),
-                Inline::LineBreak => "  \n".into(),
-                Inline::FootnoteReference { name } => format!("[^{name}]"),
-            });
+            out.push_str(&self.inline(value)?);
         }
         Ok(out)
     }
+
+    fn inline(&mut self, value: &Inline) -> Result<String, Error> {
+        match value {
+            Inline::Emphasis { content } => self.decorated(content, "*"),
+            Inline::Strong { content } => self.decorated(content, "**"),
+            Inline::Strikethrough { content } => self.decorated(content, "~~"),
+            Inline::Link {
+                destination,
+                content,
+                ..
+            } => self.link(content, destination, ""),
+            Inline::Image {
+                source,
+                description,
+                ..
+            } => self.link(description, source, "!"),
+            Inline::DocumentLink(link) => self.document_link(link),
+            Inline::CrossReference { target, content } => self.cross_reference(target, content),
+            Inline::Html { value } => self.html(value),
+            Inline::Text { .. }
+            | Inline::Code { .. }
+            | Inline::Math { .. }
+            | Inline::SoftBreak
+            | Inline::LineBreak
+            | Inline::FootnoteReference { .. } => Ok(literal_inline(value)),
+        }
+    }
+
+    fn decorated(&mut self, content: &[Inline], marker: &str) -> Result<String, Error> {
+        self.inlines(content)
+            .map(|body| format!("{marker}{body}{marker}"))
+    }
+
+    fn link(&mut self, content: &[Inline], address: &str, prefix: &str) -> Result<String, Error> {
+        Ok(format!(
+            "{prefix}[{}](<{}>)",
+            self.inlines(content)?,
+            self.url(address)?
+        ))
+    }
+
+    fn document_link(&mut self, link: &berlin_document::DocumentLink) -> Result<String, Error> {
+        let url = self.documents.get(&link.target).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unpublished or unresolved linked document: {}",
+                link.target.0
+            )
+        })?;
+        let mut destination = Url::parse(url)?;
+        destination.set_fragment(link.fragment.as_deref());
+        Ok(format!(
+            "[{}](<{}>)",
+            self.inlines(&link.content)?,
+            destination
+        ))
+    }
+
+    fn cross_reference(
+        &mut self,
+        target: &berlin_document::ComponentId,
+        content: &[Inline],
+    ) -> Result<String, Error> {
+        let mut url = self.original.clone();
+        url.set_fragment(Some(target.0.as_str()));
+        self.inlines(content)
+            .map(|label| format!("[{label}](<{url}>)"))
+    }
 }
+fn literal_inline(value: &Inline) -> String {
+    match value {
+        Inline::Text { value } => escape(value),
+        Inline::Code { value } => {
+            let fence = "`".repeat(value.split('`').count());
+            format!("{fence} {value} {fence}")
+        }
+        Inline::Math { tex } => format!("${tex}$"),
+        Inline::SoftBreak => "\n".into(),
+        Inline::LineBreak => "  \n".into(),
+        Inline::FootnoteReference { name } => format!("[^{name}]"),
+        _ => unreachable!("links, formatting and inspected HTML are handled by the edition"),
+    }
+}
+
 pub(super) fn plain_html(value: &str) -> Result<String, Error> {
     use std::{cell::RefCell, rc::Rc};
     let out = Rc::new(RefCell::new(String::new()));
@@ -335,6 +411,121 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use berlin_document::{ComponentId, Equation, Figure, List, ListItem};
+
+    #[test]
+    fn preserves_anchors_tex_and_nested_markdown_whitespace() {
+        let original = Url::parse("https://example.test/notebook/note.html").unwrap();
+        let mut edition = Edition {
+            original: &original,
+            mount: &original,
+            documents: &HashMap::new(),
+            warnings: vec![],
+        };
+        let text = |value: &str| Inline::Text {
+            value: value.into(),
+        };
+        let paragraph = |value: &str| Block::Paragraph {
+            content: vec![text(value)],
+        };
+        let blocks = [
+            Block::Section {
+                id: ComponentId("scope".into()),
+                level: 2,
+                title: vec![Inline::Emphasis {
+                    content: vec![text("Scope")],
+                }],
+                role: None,
+                blocks: vec![Block::BlockQuote {
+                    blocks: vec![Block::List(List {
+                        ordered: true,
+                        start: Some(4),
+                        tight: false,
+                        items: vec![ListItem {
+                            checked: Some(false),
+                            blocks: vec![paragraph("First"), paragraph("Continuation")],
+                        }],
+                    })],
+                }],
+            },
+            Block::ThematicBreak,
+            Block::Math { tex: "a=b".into() },
+            Block::Equation(Equation {
+                id: ComponentId("eq".into()),
+                number: "2".into(),
+                tex: "c=d".into(),
+            }),
+            Block::FootnoteDefinition {
+                name: "method".into(),
+                blocks: vec![paragraph("Input"), paragraph("Output")],
+            },
+            Block::Paragraph {
+                content: vec![
+                    Inline::Strikethrough {
+                        content: vec![text("old")],
+                    },
+                    Inline::SoftBreak,
+                    Inline::CrossReference {
+                        target: ComponentId("eq".into()),
+                        content: vec![text("Equation")],
+                    },
+                    Inline::Math { tex: "c".into() },
+                    Inline::FootnoteReference {
+                        name: "method".into(),
+                    },
+                    Inline::LineBreak,
+                    Inline::Html {
+                        value: "<b>Conclusion</b>".into(),
+                    },
+                ],
+            },
+        ];
+        let output = edition.blocks(&blocks).unwrap();
+        assert!(output.starts_with(
+            "<a id=\"scope\"></a>\n\n## *Scope*\n\n> 4. [ ] First\n>    \n>    Continuation"
+        ));
+        assert!(output.contains("---\n\n$$\na=b\n$$"));
+        assert!(output.contains("<a id=\"eq\"></a>\n\n$$\nc=d\n$$\n\n(2)"));
+        assert!(output.contains("[^method]: Input\n    \n    Output"));
+        assert!(output.ends_with("~~old~~\n[Equation](<https://example.test/notebook/note.html#eq>)$c$[^method]  \nConclusion"));
+        assert_eq!(edition.warnings.len(), 3);
+    }
+
+    #[test]
+    fn renders_registered_anchors_and_keeps_component_warnings() {
+        let original = Url::parse("https://example.test/note.html").unwrap();
+        let mount = Url::parse("https://example.test/").unwrap();
+        let mut edition = Edition {
+            original: &original,
+            mount: &mount,
+            documents: &HashMap::new(),
+            warnings: vec![],
+        };
+        let blocks = [Block::Component {
+            id: ComponentId("illustration".into()),
+            name: "diagram".into(),
+            properties: Default::default(),
+            blocks: vec![
+                Block::Heading {
+                    id: Some("example".into()),
+                    level: 3,
+                    content: vec![Inline::Text {
+                        value: "Example".into(),
+                    }],
+                },
+                Block::Figure(Figure {
+                    source: "chart.svg".into(),
+                    caption: Some("Chart".into()),
+                    alt: Some("Growth".into()),
+                }),
+            ],
+        }];
+        let output = edition.blocks(&blocks).unwrap();
+        assert!(output.starts_with("<a id=\"example\"></a>\n\n### Example"));
+        assert!(output.contains("https://example.test/chart.svg"));
+        assert_eq!(edition.warnings.len(), 1);
+        assert!(edition.warnings[0].contains("Component 'diagram' exported as static content"));
+    }
 
     #[test]
     fn structural_export_preserves_formatting_and_mount_relative_assets() {

@@ -72,6 +72,13 @@ fn print_comparison(comparison: &ReleaseComparison) -> Result<(), Error> {
     println!("Release comparison (verified local snapshots; no live status checked)");
     println!("Before: {}", comparison.before.id);
     println!("After:  {}", comparison.after.id);
+    print_release_metadata(comparison)?;
+    print_file_changes(&comparison.files);
+    print_document_comparison(&comparison.documents);
+    Ok(())
+}
+
+fn print_release_metadata(comparison: &ReleaseComparison) -> Result<(), Error> {
     let before = &comparison.before.metadata;
     let after = &comparison.after.metadata;
     if comparison.metadata_changed {
@@ -87,7 +94,10 @@ fn print_comparison(comparison: &ReleaseComparison) -> Result<(), Error> {
     } else {
         println!("Release metadata unchanged.");
     }
-    let files = &comparison.files;
+    Ok(())
+}
+
+fn print_file_changes(files: &tasks::release::diff::FileChanges) {
     println!(
         "Files: {} added, {} modified, {} removed, {} unchanged",
         files.added.len(),
@@ -110,8 +120,6 @@ fn print_comparison(comparison: &ReleaseComparison) -> Result<(), Error> {
     for file in &files.removed {
         println!("- {} ({} bytes)", file.path, file.bytes);
     }
-    print_document_comparison(&comparison.documents);
-    Ok(())
 }
 
 fn print_document_comparison(comparison: &DocumentComparison) {

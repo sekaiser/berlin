@@ -1,6 +1,9 @@
 //! A reviewed local edition for Substack's editor, not a private publishing API.
 use super::*;
-use comrak::{Arena, Options, nodes::NodeValue};
+use comrak::{
+    Arena, Options,
+    nodes::{AstNode, NodeValue},
+};
 use std::{io::Write, path::PathBuf};
 
 pub(super) const INPUT_LIMIT: usize = 512 * 1024;
@@ -35,10 +38,8 @@ pub(crate) struct Body {
     pub html: String,
 }
 fn root(url: &Url) -> Result<(), Error> {
-    if url.scheme() != "https"
+    if !public_https(url)
         || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
         || url.port().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
@@ -48,31 +49,19 @@ fn root(url: &Url) -> Result<(), Error> {
     }
     Ok(())
 }
+fn public_https(url: &Url) -> bool {
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+}
+
 pub(super) fn read(text: &str, original: &Url) -> Result<Draft, Error> {
-    if original.scheme() != "https"
-        || !original.username().is_empty()
-        || original.password().is_some()
-    {
+    if !public_https(original) {
         bail!("Substack source_url must identify the public HTTPS article");
     }
     if text.len() > INPUT_LIMIT {
         bail!("Substack draft exceeds the 512 KiB local edition budget");
     }
     let draft: Draft = serde_json::from_str(text)?;
-    if draft.schema_version != 1
-        || draft.source_url != *original
-        || draft.title.trim().is_empty()
-        || draft.title.len() > 1024
-        || draft.subtitle.len() > 4096
-        || draft.title.chars().any(char::is_control)
-        || draft.subtitle.chars().any(char::is_control)
-        || draft.body_markdown.trim().is_empty()
-        || draft
-            .body_markdown
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-        || draft.body_markdown.trim_start().starts_with("---")
-    {
+    if !draft.matches_source(original) || !draft.valid_edition_text() {
         bail!(
             "Substack requires a title, nonempty body without frontmatter, and the sealed source_url"
         );
@@ -82,6 +71,32 @@ pub(super) fn read(text: &str, original: &Url) -> Result<Draft, Error> {
     }
     Ok(draft)
 }
+impl Draft {
+    fn matches_source(&self, original: &Url) -> bool {
+        self.schema_version == 1 && self.source_url == *original
+    }
+
+    fn valid_edition_text(&self) -> bool {
+        !self.title.trim().is_empty()
+            && valid_heading(&self.title, 1024)
+            && valid_heading(&self.subtitle, 4096)
+            && valid_body(&self.body_markdown)
+    }
+}
+
+fn valid_heading(value: &str, max_len: usize) -> bool {
+    value.len() <= max_len && !value.chars().any(char::is_control)
+}
+
+fn valid_body(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    !trimmed.is_empty()
+        && !trimmed.starts_with("---")
+        && !body
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
 pub(super) fn has_destination(text: &str) -> bool {
     serde_json::from_str::<Draft>(text)
         .is_ok_and(|draft| draft.publication_url.is_some_and(|url| root(&url).is_ok()))
@@ -126,46 +141,33 @@ pub(super) fn render(text: &str, original: &Url) -> Result<(Body, Vec<String>), 
     if draft.publication_url.is_none() {
         warnings.push("Set publication_url in substack.json before approving this edition.".into());
     }
+    let html = format_edition(&draft.body_markdown, original, &mut warnings)?;
+    warnings.sort();
+    warnings.dedup();
+    Ok((
+        Body {
+            schema_version: 1,
+            html,
+        },
+        warnings,
+    ))
+}
+
+fn format_edition(
+    markdown: &str,
+    original: &Url,
+    warnings: &mut Vec<String>,
+) -> Result<String, Error> {
     let arena = Arena::new();
     let mut options = Options::default();
     options.extension.table = true;
     options.extension.footnotes = true;
     options.extension.strikethrough = true;
     // Raw HTML remains disabled, including iframe/script embeds and handlers.
-    let document = comrak::parse_document(&arena, &draft.body_markdown, &options);
+    let document = comrak::parse_document(&arena, markdown, &options);
     let nodes = document.descendants().collect::<Vec<_>>();
     for node in nodes {
-        let mut ast = node.data.borrow_mut();
-        match &mut ast.value {
-            NodeValue::Link(link) | NodeValue::Image(link) => {
-                let url = original.join(&link.url)?;
-                if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
-                {
-                    bail!("Substack links and images must resolve to public HTTPS URLs");
-                }
-                // Substack may rewrite heading IDs. Source-section links retain
-                // their meaning on the original site; generated footnotes stay local.
-                link.url = url.to_string();
-            }
-            NodeValue::HtmlInline(value) if matches!(value.trim(), "<br>" | "<br/>" | "<br />") => {
-                ast.value = NodeValue::LineBreak;
-            }
-            NodeValue::HtmlBlock(_) | NodeValue::HtmlInline(_) | NodeValue::Raw(_) => {
-                warnings.push("Raw HTML and explicit source anchors were omitted from this edition. Embeds need manual adaptation.".into());
-                node.detach();
-            }
-            _ => {}
-        }
-    }
-    struct BoundedHtml(String);
-    impl std::fmt::Write for BoundedHtml {
-        fn write_str(&mut self, value: &str) -> std::fmt::Result {
-            if self.0.len().saturating_add(value.len()) > HTML_LIMIT {
-                return Err(std::fmt::Error);
-            }
-            self.0.push_str(value);
-            Ok(())
-        }
+        prepare_node(node, original, warnings)?;
     }
     let mut output = BoundedHtml(String::new());
     comrak::format_html(document, &options, &mut output)
@@ -178,16 +180,52 @@ pub(super) fn render(text: &str, original: &Url) -> Result<(Body, Vec<String>), 
     if html.len() > HTML_LIMIT {
         bail!("Substack HTML exceeds the 2 MiB local edition budget");
     }
-    warnings.sort();
-    warnings.dedup();
-    Ok((
-        Body {
-            schema_version: 1,
-            html,
-        },
-        warnings,
-    ))
+    Ok(html)
 }
+
+fn prepare_node(
+    node: &AstNode<'_>,
+    original: &Url,
+    warnings: &mut Vec<String>,
+) -> Result<(), Error> {
+    let mut ast = node.data.borrow_mut();
+    match &mut ast.value {
+        NodeValue::Link(link) | NodeValue::Image(link) => {
+            link.url = source_destination(original, &link.url)?;
+        }
+        NodeValue::HtmlInline(value) if matches!(value.trim(), "<br>" | "<br/>" | "<br />") => {
+            ast.value = NodeValue::LineBreak;
+        }
+        NodeValue::HtmlBlock(_) | NodeValue::HtmlInline(_) | NodeValue::Raw(_) => {
+            warnings.push("Raw HTML and explicit source anchors were omitted from this edition. Embeds need manual adaptation.".into());
+            node.detach();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn source_destination(original: &Url, destination: &str) -> Result<String, Error> {
+    let url = original.join(destination)?;
+    if !public_https(&url) {
+        bail!("Substack links and images must resolve to public HTTPS URLs");
+    }
+    // Substack may rewrite heading IDs. Authored links stay on the original site,
+    // while links generated from Markdown footnotes stay local.
+    Ok(url.to_string())
+}
+
+struct BoundedHtml(String);
+impl std::fmt::Write for BoundedHtml {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if self.0.len().saturating_add(value.len()) > HTML_LIMIT {
+            return Err(std::fmt::Error);
+        }
+        self.0.push_str(value);
+        Ok(())
+    }
+}
+
 pub(super) fn check_publication(text: &str, url: &Url) -> Result<(), Error> {
     let draft: Draft = serde_json::from_str(text)?;
     let publication = draft
@@ -254,22 +292,21 @@ pub(crate) fn preview(project: &Project, source: &Source) -> Result<serde_json::
         bail!("Substack preview exceeds its 4 MiB budget");
     }
     let path = path(project, source);
+    ensure_generated_preview(&path)?;
+    release::atomic_file(&path, |file| Ok(file.write_all(html.as_bytes())?))?;
+    Ok(
+        serde_json::json!({"path":path,"review_id":snapshot.id()?,"approval_allowed":snapshot.approval_allowed(),"warnings":snapshot.warnings,"remote_io":false}),
+    )
+}
+
+fn ensure_generated_preview(path: &std::path::Path) -> Result<(), Error> {
     if path.try_exists()? {
-        let previous = super::review::read_text(&path, PREVIEW_LIMIT)?;
+        let previous = super::review::read_text(path, PREVIEW_LIMIT)?;
         if !previous.contains(MARKER) {
             bail!("refusing to overwrite a file that is not a generated Substack preview");
         }
     }
-    let parent = path.parent().unwrap();
-    release::ensure_directory(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(html.as_bytes())?;
-    file.as_file().sync_all()?;
-    file.persist(&path).map_err(|error| error.error)?;
-    release::sync_directory(parent)?;
-    Ok(
-        serde_json::json!({"path":path,"review_id":snapshot.id()?,"approval_allowed":snapshot.approval_allowed(),"warnings":snapshot.warnings,"remote_io":false}),
-    )
+    Ok(())
 }
 
 #[cfg(test)]

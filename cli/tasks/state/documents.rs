@@ -1,5 +1,6 @@
 //! An index of verified sealed manifests. Bundles remain the authority for bytes.
 use super::*;
+use berlin_document::ContentId;
 use release::{Manifest, WebsiteRelease, documents::DocumentRevision};
 
 const MANIFEST_LIMIT: usize = 16 * 1024 * 1024;
@@ -29,19 +30,24 @@ pub(super) fn scan(project: &Project) -> Result<Vec<WebsiteRelease>, Error> {
     paths.sort();
     let mut releases = vec![];
     for path in paths {
-        let id = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("invalid release directory name")?;
-        if id.starts_with(".preparing-") {
-            continue;
+        if let Some(release) = open_indexable_release(project, &path)? {
+            releases.push(release);
         }
-        releases.push(
-            release::open(project, id)
-                .with_context(|| format!("cannot index sealed release {id}"))?,
-        );
     }
     Ok(releases)
+}
+
+fn open_indexable_release(project: &Project, path: &Path) -> Result<Option<WebsiteRelease>, Error> {
+    let id = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid release directory name")?;
+    if id.starts_with(".preparing-") {
+        return Ok(None);
+    }
+    release::open(project, id)
+        .with_context(|| format!("cannot index sealed release {id}"))
+        .map(Some)
 }
 
 fn entries(manifest: &Manifest) -> impl Iterator<Item = (&DocumentRevision, u8)> {
@@ -70,9 +76,16 @@ fn insert(tx: &rusqlite::Transaction<'_>, release: &WebsiteRelease) -> Result<()
         if existing != payload {
             bail!("indexed release manifest differs from verified bundle");
         }
-        check_entries(tx, &release.id, &release.manifest)?;
-        return Ok(());
+        return check_entries(tx, &release.id, &release.manifest);
     }
+    insert_projection(tx, release, &payload)
+}
+
+fn insert_projection(
+    tx: &rusqlite::Transaction<'_>,
+    release: &WebsiteRelease,
+    payload: &str,
+) -> Result<(), Error> {
     tx.execute(
         "INSERT INTO sealed_releases VALUES (?1,?2)",
         params![release.id, payload],
@@ -97,22 +110,37 @@ fn insert(tx: &rusqlite::Transaction<'_>, release: &WebsiteRelease) -> Result<()
 fn check_entries(connection: &Connection, id: &str, manifest: &Manifest) -> Result<(), Error> {
     let mut query = connection.prepare("SELECT document_id,title,path,content_sha256,metadata_sha256,fingerprint_version FROM release_documents WHERE release_id=?1 ORDER BY document_id")?;
     let mut rows = query.query([id])?;
-    for (entry, version) in entries(manifest) {
+    for (expected, version) in entries(manifest) {
         let row = rows.next()?.context("missing indexed document revision")?;
-        if row.get::<_, String>(0)? != entry.id.0
-            || row.get::<_, String>(1)? != entry.title
-            || row.get::<_, String>(2)? != entry.path
-            || row.get::<_, String>(3)? != entry.content_sha256
-            || row.get::<_, String>(4)? != entry.metadata_sha256
-            || row.get::<_, u8>(5)? != version
-        {
-            bail!("indexed document revision differs from sealed manifest");
-        }
+        check_revision(row, expected, version)?;
     }
     if rows.next()?.is_some() {
         bail!("extra indexed document revision");
     }
     Ok(())
+}
+
+fn check_revision(
+    row: &rusqlite::Row<'_>,
+    expected: &DocumentRevision,
+    version: u8,
+) -> Result<(), Error> {
+    let (actual, actual_version) = read_revision(row)?;
+    if (&actual, actual_version) != (expected, version) {
+        bail!("indexed document revision differs from sealed manifest");
+    }
+    Ok(())
+}
+
+fn read_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<(DocumentRevision, u8)> {
+    let revision = DocumentRevision {
+        id: ContentId(row.get(0)?),
+        title: row.get(1)?,
+        path: row.get(2)?,
+        content_sha256: row.get(3)?,
+        metadata_sha256: row.get(4)?,
+    };
+    Ok((revision, row.get(5)?))
 }
 
 impl Store {
@@ -145,6 +173,16 @@ impl Store {
         Ok(manifest)
     }
     pub(super) fn validate_documents(&self) -> Result<(), Error> {
+        self.validate_document_parents()?;
+        let mut query = self
+            .connection
+            .prepare("SELECT id FROM sealed_releases ORDER BY id")?;
+        for id in query.query_map([], |row| row.get::<_, String>(0))? {
+            self.checked_manifest(&id?)?;
+        }
+        Ok(())
+    }
+    fn validate_document_parents(&self) -> Result<(), Error> {
         if self
             .connection
             .prepare("PRAGMA foreign_key_check(release_documents)")?
@@ -152,15 +190,12 @@ impl Store {
         {
             bail!("indexed document references a missing release");
         }
-        let mut query = self
-            .connection
-            .prepare("SELECT id FROM sealed_releases ORDER BY id")?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            check_entries(&self.connection, &id, &self.manifest(&id)?)?;
-        }
         Ok(())
+    }
+    fn checked_manifest(&self, id: &str) -> Result<Manifest, Error> {
+        let manifest = self.manifest(id)?;
+        check_entries(&self.connection, id, &manifest)?;
+        Ok(manifest)
     }
     pub(crate) fn documents(&self, limit: usize) -> Result<serde_json::Value, Error> {
         validate_limit(limit)?;
@@ -186,14 +221,22 @@ impl Store {
         )
     }
     pub(crate) fn document(&self, id: &str, limit: usize) -> Result<serde_json::Value, Error> {
-        validate_limit(limit)?;
-        if id.trim().is_empty() || id.chars().any(char::is_control) {
-            bail!("invalid document ID");
-        }
+        validate_document_query(id, limit)?;
         let tx = self.connection.unchecked_transaction()?;
         self.validate_documents()?;
-        let history =
-            announcement::store::validate(self.records("approvals")?, self.records("reports")?)?;
+        let history = self.validated_history()?;
+        let (total, releases) = self.document_releases(id, limit)?;
+        let observations = releases
+            .iter()
+            .map(|release| self.document_observation(id, release, limit, &history))
+            .collect::<Result<Vec<_>, _>>()?;
+        let metrics = self.metric_coverage(id)?;
+        tx.commit()?;
+        Ok(
+            serde_json::json!({"id":id,"observations":observations,"total":total,"order":"release_id","limit":limit,"remote_verified":false,"bundles_reverified":false,"metrics":metrics}),
+        )
+    }
+    fn document_releases(&self, id: &str, limit: usize) -> Result<(i64, Vec<String>), Error> {
         let total: i64 = self.connection.query_row(
             "SELECT count(*) FROM release_documents WHERE document_id=?1",
             [id],
@@ -203,27 +246,50 @@ impl Store {
         let releases = query
             .query_map(params![id, limit as i64], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut observations = vec![];
-        for release_id in releases {
-            let manifest = self.manifest(&release_id)?;
-            check_entries(&self.connection, &release_id, &manifest)?;
-            let (entry, version) = entries(&manifest)
-                .find(|(entry, _)| entry.id.0 == id)
-                .context("document missing from indexed manifest")?;
-            let reports = history.iter().filter(|h| h.approval.snapshot.document.id.0 == id && h.approval.snapshot.after_release == release_id)
-                .filter_map(|h| h.publication.as_ref().map(|p| serde_json::json!({"review_id":h.approval.review_id,"account":h.approval.snapshot.account,
-                    "post_url":p.post_url,"evidence":"user_reported","recorded_at_unix_seconds":p.recorded_at_unix_seconds}))).collect::<Vec<_>>();
-            observations.push(serde_json::json!({"release":release_id,"document":entry,"fingerprint_version":version,
-                "website_url":manifest.url,"destination":manifest.destination,"pipeline":manifest.pipeline,
-                "website_publication":self.publication(&release_id)?,"reported_announcements":reports,
-                "build_lineage":self.release_lineage(&release_id,limit)?}));
-        }
-        let metrics = self.metric_coverage(id)?;
-        tx.commit()?;
+        Ok((total, releases))
+    }
+    fn document_observation(
+        &self,
+        id: &str,
+        release_id: &str,
+        limit: usize,
+        history: &[announcement::HistoryEntry],
+    ) -> Result<serde_json::Value, Error> {
+        let manifest = self.checked_manifest(release_id)?;
+        let (entry, version) = entries(&manifest)
+            .find(|(entry, _)| entry.id.0 == id)
+            .context("document missing from indexed manifest")?;
+        let reports = document_reports(history, id, release_id);
         Ok(
-            serde_json::json!({"id":id,"observations":observations,"total":total,"order":"release_id","limit":limit,"remote_verified":false,"bundles_reverified":false,"metrics":metrics}),
+            serde_json::json!({"release":release_id,"document":entry,"fingerprint_version":version,
+            "website_url":manifest.url,"destination":manifest.destination,"pipeline":manifest.pipeline,
+            "website_publication":self.publication(release_id)?,"reported_announcements":reports,
+            "build_lineage":self.release_lineage(release_id,limit)?}),
         )
     }
+}
+
+fn document_reports(
+    history: &[announcement::HistoryEntry],
+    id: &str,
+    release_id: &str,
+) -> Vec<serde_json::Value> {
+    history
+        .iter()
+        .filter(|item| item.approval.snapshot.document.id.0 == id && item.approval.snapshot.after_release == release_id)
+        .filter_map(|item| item.publication.as_ref().map(|publication| {
+            serde_json::json!({"review_id":item.approval.review_id,"account":item.approval.snapshot.account,
+                "post_url":publication.post_url,"evidence":"user_reported","recorded_at_unix_seconds":publication.recorded_at_unix_seconds})
+        }))
+        .collect()
+}
+
+fn validate_document_query(id: &str, limit: usize) -> Result<(), Error> {
+    validate_limit(limit)?;
+    if id.trim().is_empty() || id.chars().any(char::is_control) {
+        bail!("invalid document ID");
+    }
+    Ok(())
 }
 
 fn validate_limit(limit: usize) -> Result<(), Error> {

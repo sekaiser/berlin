@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use berlin_document::{ComponentId, PropertyValue};
+use berlin_document::{ComponentId, ContentId, PropertyValue};
 use berlin_document_html::{Html, Renderer as SemanticRenderer, SemanticComponentPresenter};
 use berlin_publication::*;
 use serde::{Deserialize, Serialize};
@@ -186,12 +186,79 @@ impl PublicationHtmlRenderer {
         extra_context: Option<&Context>,
         local_urls: &BTreeMap<ResourceId, String>,
     ) -> Result<HtmlPublication> {
+        let (stylesheets, site_value) =
+            self.presentation(assembly, registry, site, page_template, extra_context)?;
+        let state = Arc::new(Mutex::new(SlotStore::new(
+            assembly.catalog().limits().fragment_bytes,
+        )));
+        let mut tera = self.tera.clone();
+        tera.register_function("render_slot", SlotBridge(state.clone()));
+        let descriptions = featured_descriptions(assembly)?;
+        let source_descriptions_parsed = descriptions.len();
+        let mut session = Session {
+            tera: &tera,
+            renderer: self,
+            assembly,
+            state: state.clone(),
+            site: &site_value,
+            semantic: SemanticRenderer::default()
+                .with_document_routes(semantic_routes(assembly.catalog(), local_urls)),
+            cursor: 0,
+            rendered: 0,
+            descriptions,
+            local_urls,
+        };
+        let root = session.component(&assembly.spec().root, 0)?;
+        store_slot(&state, "page", "body", root)?;
+        let html = render_page(
+            assembly,
+            &tera,
+            &site_value,
+            &state,
+            page_template,
+            extra_context,
+        )?;
+        let peak_fragment_bytes = state
+            .lock()
+            .map_err(|_| error(Code::TemplateContextFailure, "slot store poisoned"))?
+            .peak;
+        let manifest = self.build_manifest(assembly, site, &stylesheets)?;
+        Ok(HtmlPublication {
+            html,
+            manifest,
+            stylesheets,
+            metrics: RenderMetrics {
+                template_snapshots_parsed: 1,
+                templates_parsed: self.tera.templates.len(),
+                environments_prepared: 1,
+                peak_fragment_bytes,
+                components_rendered: session.rendered,
+                source_descriptions_parsed,
+            },
+        })
+    }
+
+    fn presentation(
+        &self,
+        assembly: &PublicationAssembly,
+        registry: &ComponentRegistry,
+        site: &PublicationSite,
+        page_template: &str,
+        extra_context: Option<&Context>,
+    ) -> Result<(BTreeSet<String>, Value)> {
         registry.validate_channel(assembly.spec(), Channel::Html, assembly.catalog().limits())?;
         let mount: url::Url = site
             .url
             .parse()
             .map_err(|e| error(Code::UnsafeUrl, format!("destination URL: {e}")))?;
         let mount = mount_url(&mount)?;
+        let stylesheets = self.stylesheets(assembly)?;
+        self.require_template(page_template, "required page wrapper is absent")?;
+        let site_value = site_context(site, &mount, &stylesheets, extra_context)?;
+        Ok((stylesheets, site_value))
+    }
+
+    fn stylesheets(&self, assembly: &PublicationAssembly) -> Result<BTreeSet<String>> {
         let mut stylesheets = BTreeSet::new();
         let mut checked_bindings = BTreeSet::new();
         for placement in assembly.placements() {
@@ -212,20 +279,22 @@ impl PublicationHtmlRenderer {
                     )
                     .at(&assembly.spec().metadata.id.0, &placement.occurrence.path)
                 })?;
-            if !self.tera.templates.contains_key(&binding.template) {
-                return Err(template_error(
-                    Code::MissingTemplate,
-                    &binding.template,
-                    "required component template is absent",
-                ));
-            }
-            crate::audit::audit(&self.tera, &binding.template)
-                .map_err(|e| template_error(Code::TemplateContextFailure, &binding.template, e))?;
-            for entry in &binding.stylesheets {
-                logical_name(entry)?;
-                stylesheets.insert(entry.clone());
-            }
+            self.validate_binding(
+                binding,
+                "required component template is absent",
+                &mut stylesheets,
+            )?;
         }
+        self.semantic_stylesheets(assembly, &checked_bindings, &mut stylesheets)?;
+        Ok(stylesheets)
+    }
+
+    fn semantic_stylesheets(
+        &self,
+        assembly: &PublicationAssembly,
+        checked_bindings: &BTreeSet<&berlin_publication::ComponentKey>,
+        stylesheets: &mut BTreeSet<String>,
+    ) -> Result<()> {
         for key in assembly.components() {
             if checked_bindings.contains(key) {
                 continue;
@@ -236,164 +305,183 @@ impl PublicationHtmlRenderer {
                     format!("missing semantic component binding for '{key}'"),
                 )
             })?;
-            if !self.tera.templates.contains_key(&binding.template) {
-                return Err(template_error(
-                    Code::MissingTemplate,
-                    &binding.template,
-                    "required semantic component template is absent",
-                ));
-            }
-            crate::audit::audit(&self.tera, &binding.template)
-                .map_err(|e| template_error(Code::TemplateContextFailure, &binding.template, e))?;
-            for entry in &binding.stylesheets {
-                logical_name(entry)?;
-                stylesheets.insert(entry.clone());
-            }
+            self.validate_binding(
+                binding,
+                "required semantic component template is absent",
+                stylesheets,
+            )?;
         }
-        if !self.tera.templates.contains_key(page_template) {
-            return Err(template_error(
-                Code::MissingTemplate,
-                page_template,
-                "required page wrapper is absent",
-            ));
-        }
-        crate::audit::audit(&self.tera, page_template)
-            .map_err(|e| template_error(Code::TemplateContextFailure, page_template, e))?;
-        let mut site_value = json!({"url":mount.as_str().trim_end_matches('/'), "title":site.title, "author":site.author, "stylesheets":stylesheets.iter().map(|entry| mount.join(&format!("assets/css/{entry}")).map(|u| u.to_string())).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| error(Code::UnsafeUrl,e.to_string()))?});
-        // One explicit presentation hint for components in a site. Do not leak
-        // the surrounding template's arbitrary context into component scopes.
-        if let Some(path) = extra_context.and_then(|context| context.get("page_path")) {
-            site_value["page_path"] = path.clone();
-        }
+        Ok(())
+    }
 
-        let state = Arc::new(Mutex::new(SlotStore::new(
-            assembly.catalog().limits().fragment_bytes,
-        )));
-        let mut tera = self.tera.clone();
-        tera.register_function("render_slot", SlotBridge(state.clone()));
-        let routes = assembly
-            .catalog()
-            .resources()
-            .filter_map(|entry| {
-                if entry.descriptor().origin == ResourceOrigin::Local {
-                    local_urls
-                        .get(&entry.descriptor().id)
-                        .map(String::as_str)
-                        .or_else(|| entry.original_url())
-                        .map(|url| {
-                            (
-                                berlin_document::ContentId(entry.descriptor().id.leaf().into()),
-                                url.to_owned(),
-                            )
-                        })
-                } else {
-                    None
-                }
-            })
-            .collect::<HashMap<_, _>>();
-        let mut descriptions = HashMap::new();
-        for placement in assembly
-            .placements()
-            .iter()
-            .filter(|p| p.occurrence.component.to_string() == "berlin.featured_work@1")
-        {
-            for reference in &placement.sources {
-                if descriptions.contains_key(reference.id.as_str()) {
-                    continue;
-                }
-                let resource = assembly.catalog().resolve_resource(reference)?;
-                if let ResourceHandle::Local(entry) = resource.handle()
-                    && let Some(description) = &entry.document().metadata.description
-                {
-                    if description.len() > assembly.catalog().limits().string_bytes {
-                        return Err(error(
-                            Code::ResourceLimit,
-                            "source description exceeds string budget",
-                        ));
-                    }
-                    let source = markdown::Source::in_memory(description);
-                    let document = markdown::Parser::new()
-                        .parse(&source)
-                        .map_err(|e| error(Code::InvalidSource, e.to_string()))?;
-                    descriptions.insert(reference.id.as_str().to_owned(), document.blocks);
-                }
-            }
+    fn validate_binding(
+        &self,
+        binding: &HtmlBinding,
+        missing: &str,
+        stylesheets: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        self.require_template(&binding.template, missing)?;
+        for entry in &binding.stylesheets {
+            logical_name(entry)?;
+            stylesheets.insert(entry.clone());
         }
-        let source_descriptions_parsed = descriptions.len();
-        let mut session = Session {
-            tera: &tera,
-            renderer: self,
-            assembly,
-            state: state.clone(),
-            site: &site_value,
-            semantic: SemanticRenderer::default().with_document_routes(routes),
-            cursor: 0,
-            rendered: 0,
-            descriptions,
-            local_urls,
-        };
-        let root = session.component(&assembly.spec().root, 0)?;
-        store_slot(&state, "page", "body", root)?;
-        let mut context = context(
-            assembly,
-            &site_value,
-            "page",
-            1,
-            Value::Object(Default::default()),
-            slot_metadata(&state, "page")?,
-        );
-        if let Some(extra) = extra_context {
-            context.extend(extra.clone());
+        Ok(())
+    }
+
+    fn require_template(&self, template: &str, missing: &str) -> Result<()> {
+        if !self.tera.templates.contains_key(template) {
+            return Err(template_error(Code::MissingTemplate, template, missing));
         }
-        let html = render_template(
-            &tera,
-            page_template,
-            &context,
-            &state,
-            "page",
-            assembly.catalog().limits(),
-        )?;
-        validate_structure(
-            &html,
-            site_value["stylesheets"].as_array().ok_or_else(|| {
-                error(
-                    Code::InvalidProperty,
-                    "stylesheet projection must be an array",
-                )
-            })?,
-        )?;
-        let peak_fragment_bytes = state
-            .lock()
-            .map_err(|_| error(Code::TemplateContextFailure, "slot store poisoned"))?
-            .peak;
+        crate::audit::audit(&self.tera, template)
+            .map_err(|e| template_error(Code::TemplateContextFailure, template, e))
+    }
+
+    fn build_manifest(
+        &self,
+        assembly: &PublicationAssembly,
+        site: &PublicationSite,
+        stylesheets: &BTreeSet<String>,
+    ) -> Result<PublicationManifest> {
         let configuration_digest = fingerprint(
             "html-config/v1",
             &(
                 site,
                 assembly.catalog().options(),
-                &stylesheets,
+                stylesheets,
                 &self.bindings,
             ),
         )?;
-        let manifest = assembly.manifest(
+        assembly.manifest(
             Channel::Html,
             self.input_digests.clone(),
             configuration_digest,
-        )?;
-        Ok(HtmlPublication {
-            html,
-            manifest,
-            stylesheets,
-            metrics: RenderMetrics {
-                template_snapshots_parsed: 1,
-                templates_parsed: self.tera.templates.len(),
-                environments_prepared: 1,
-                peak_fragment_bytes,
-                components_rendered: session.rendered,
-                source_descriptions_parsed,
-            },
-        })
+        )
     }
+}
+
+fn site_context(
+    site: &PublicationSite,
+    mount: &url::Url,
+    stylesheets: &BTreeSet<String>,
+    extra: Option<&Context>,
+) -> Result<Value> {
+    let mut site_value = json!({"url":mount.as_str().trim_end_matches('/'), "title":site.title, "author":site.author, "stylesheets":stylesheets.iter().map(|entry| mount.join(&format!("assets/css/{entry}")).map(|u| u.to_string())).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| error(Code::UnsafeUrl,e.to_string()))?});
+    // One explicit presentation hint for components in a site. Do not leak
+    // the surrounding template's arbitrary context into component scopes.
+    if let Some(path) = extra.and_then(|context| context.get("page_path")) {
+        site_value["page_path"] = path.clone();
+    }
+    Ok(site_value)
+}
+
+fn stylesheet_urls(site_value: &Value) -> Result<&[Value]> {
+    site_value["stylesheets"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| {
+            error(
+                Code::InvalidProperty,
+                "stylesheet projection must be an array",
+            )
+        })
+}
+
+fn render_page(
+    assembly: &PublicationAssembly,
+    tera: &Tera,
+    site_value: &Value,
+    state: &Store,
+    page_template: &str,
+    extra_context: Option<&Context>,
+) -> Result<String> {
+    let mut context = context(
+        assembly,
+        site_value,
+        "page",
+        1,
+        Value::Object(Default::default()),
+        slot_metadata(state, "page")?,
+    );
+    if let Some(extra) = extra_context {
+        context.extend(extra.clone());
+    }
+    let html = render_template(
+        tera,
+        page_template,
+        &context,
+        state,
+        "page",
+        assembly.catalog().limits(),
+    )?;
+    let stylesheets = stylesheet_urls(site_value)?;
+    validate_structure(&html, stylesheets)?;
+    Ok(html)
+}
+
+fn semantic_routes(
+    catalog: &PublicationCatalog,
+    local_urls: &BTreeMap<ResourceId, String>,
+) -> HashMap<ContentId, String> {
+    catalog
+        .resources()
+        .filter(|e| e.descriptor().origin == ResourceOrigin::Local)
+        .filter_map(|e| {
+            local_urls
+                .get(&e.descriptor().id)
+                .map(String::as_str)
+                .or_else(|| e.original_url())
+                .map(|url| (ContentId(e.descriptor().id.leaf().into()), url.to_owned()))
+        })
+        .collect::<HashMap<_, _>>()
+}
+
+fn built_in(key: &ComponentKey, name: &str) -> bool {
+    key.namespace() == "berlin" && key.version() == 1 && key.name() == name
+}
+
+fn featured_descriptions(
+    assembly: &PublicationAssembly,
+) -> Result<HashMap<String, Vec<berlin_document::Block>>> {
+    let mut descriptions = HashMap::new();
+    for placement in assembly
+        .placements()
+        .iter()
+        .filter(|p| built_in(&p.occurrence.component, "featured_work"))
+    {
+        for reference in &placement.sources {
+            if descriptions.contains_key(reference.id.as_str()) {
+                continue;
+            }
+            if let Some(blocks) = load_featured_description(assembly.catalog(), reference)? {
+                descriptions.insert(reference.id.as_str().to_owned(), blocks);
+            }
+        }
+    }
+    Ok(descriptions)
+}
+
+fn load_featured_description(
+    catalog: &PublicationCatalog,
+    reference: &ResourceRef,
+) -> Result<Option<Vec<berlin_document::Block>>> {
+    let resource = catalog.resolve_resource(reference)?;
+    let ResourceHandle::Local(entry) = resource.handle() else {
+        return Ok(None);
+    };
+    let Some(description) = &entry.document().metadata.description else {
+        return Ok(None);
+    };
+    if description.len() > catalog.limits().string_bytes {
+        return Err(error(
+            Code::ResourceLimit,
+            "source description exceeds string budget",
+        ));
+    }
+    let source = markdown::Source::in_memory(description);
+    markdown::Parser::new()
+        .parse(&source)
+        .map(|document| Some(document.blocks))
+        .map_err(|e| error(Code::InvalidSource, e.to_string()))
 }
 
 struct Slot {
@@ -530,34 +618,44 @@ fn render_template(
     })?;
     let rendered = String::from_utf8(sink.into_bytes())
         .map_err(|e| template_error(Code::TemplateContextFailure, template, e.to_string()))?;
-    let slots = {
-        let mut state = store
-            .lock()
-            .map_err(|_| error(Code::TemplateContextFailure, "slot store poisoned"))?;
-        let keys: Vec<_> = state
-            .slots
-            .keys()
-            .filter(|(o, _)| o == owner)
-            .cloned()
-            .collect();
-        let mut slots = BTreeMap::new();
-        for key in keys {
-            let slot = state.slots.remove(&key).expect("key from this map");
-            state.bytes -= slot.html.len();
-            if !slot.html.is_empty() && !slot.consumed {
-                return Err(template_error(
-                    Code::SlotOmission,
-                    template,
-                    format!("nonempty slot '{owner}/{}' was omitted", key.1),
-                ));
-            }
-            if slot.consumed {
-                slots.insert(slot.token.to_string(), slot.html);
-            }
+    let slots = take_slots(store, owner, template)?;
+    expand_slots(&rendered, slots, template, limits)
+}
+
+fn take_slots(store: &Store, owner: &str, template: &str) -> Result<BTreeMap<String, String>> {
+    let mut state = store
+        .lock()
+        .map_err(|_| error(Code::TemplateContextFailure, "slot store poisoned"))?;
+    let keys: Vec<_> = state
+        .slots
+        .keys()
+        .filter(|(o, _)| o == owner)
+        .cloned()
+        .collect();
+    let mut slots = BTreeMap::new();
+    for key in keys {
+        let slot = state.slots.remove(&key).expect("key from this map");
+        state.bytes -= slot.html.len();
+        if !slot.html.is_empty() && !slot.consumed {
+            return Err(template_error(
+                Code::SlotOmission,
+                template,
+                format!("nonempty slot '{owner}/{}' was omitted", key.1),
+            ));
         }
-        slots
-    };
-    let mut remaining = slots;
+        if slot.consumed {
+            slots.insert(slot.token.to_string(), slot.html);
+        }
+    }
+    Ok(slots)
+}
+
+fn expand_slots(
+    rendered: &str,
+    mut remaining: BTreeMap<String, String>,
+    template: &str,
+    limits: &PublicationLimits,
+) -> Result<String> {
     let mut sink = BoundedWriter::new(limits.output_bytes);
     let mut output_error = None;
     {
@@ -649,8 +747,21 @@ impl Session<'_> {
             .ok_or_else(|| error(Code::InvalidProperty, "assembly traversal mismatch"))?;
         self.cursor += 1;
         self.rendered += 1;
-        let owner = placement.occurrence.id.0.clone();
-        let key = &call.component;
+        let owner = &placement.occurrence.id;
+        let (heading, children_heading) =
+            self.component_headings(&call.component, placement, parent_heading)?;
+        self.render_child_slots(call, &owner.0, children_heading)?;
+        let props = self.component_properties(call)?;
+        self.render_semantic_slots(call, owner, heading)?;
+        self.render_component_template(call, placement, props, heading)
+    }
+
+    fn component_headings(
+        &self,
+        key: &ComponentKey,
+        placement: &Placement,
+        parent_heading: u8,
+    ) -> Result<(u8, u8)> {
         let heading = if key.name() == "portfolio" {
             1
         } else if [
@@ -685,6 +796,15 @@ impl Session<'_> {
             } else {
                 parent_heading
             };
+        Ok((heading, children_heading))
+    }
+
+    fn render_child_slots(
+        &mut self,
+        call: &ComponentCall,
+        owner: &str,
+        children_heading: u8,
+    ) -> Result<()> {
         for (name, children) in &call.slots {
             let mut output = BoundedWriter::new(self.assembly.catalog().limits().output_bytes);
             for child in &children.0 {
@@ -694,130 +814,140 @@ impl Session<'_> {
             }
             let html = String::from_utf8(output.into_bytes())
                 .map_err(|e| error(Code::TemplateContextFailure, e.to_string()))?;
-            store_slot(&self.state, &owner, name, html)?;
+            store_slot(&self.state, owner, name, html)?;
         }
+        Ok(())
+    }
+
+    fn component_properties(&self, call: &ComponentCall) -> Result<Value> {
         let mut props = serde_json::Map::new();
         for (name, property) in &call.properties {
             props.insert(name.clone(), self.property(property)?);
         }
-        if let Some(Property::Text(text)) = call.properties.get("text") {
-            props.insert(
-                "paragraphs".into(),
-                json!(text.split("\n\n").collect::<Vec<_>>()),
+        for (property, key) in [
+            ("text", "paragraphs"),
+            ("annotation", "annotation_paragraphs"),
+        ] {
+            if let Some(Property::Text(text)) = call.properties.get(property) {
+                props.insert(key.into(), json!(text.split("\n\n").collect::<Vec<_>>()));
+            }
+        }
+        Ok(Value::Object(props))
+    }
+
+    fn render_semantic_slots(
+        &self,
+        call: &ComponentCall,
+        owner: &OccurrenceId,
+        heading: u8,
+    ) -> Result<()> {
+        if built_in(&call.component, "featured_work") {
+            self.render_featured(call, &owner.0)?;
+        }
+        if built_in(&call.component, "excerpt") {
+            self.render_excerpt(call, owner, heading)?;
+        }
+        Ok(())
+    }
+
+    fn render_featured(&self, call: &ComponentCall, owner: &str) -> Result<()> {
+        let Property::Resource(reference) = &call.properties["source"] else {
+            return Err(error(Code::InvalidProperty, "expected source"));
+        };
+        let resource = self.assembly.catalog().resolve_resource(reference)?;
+        let description = self.descriptions.get(reference.id.as_str()).map_or_else(
+            || Ok(String::new()),
+            |blocks| self.render_description(resource, blocks, owner),
+        )?;
+        store_slot(&self.state, owner, "source_description", description)
+    }
+
+    fn render_description(
+        &self,
+        resource: &ResourceEntry,
+        blocks: &[berlin_document::Block],
+        owner: &str,
+    ) -> Result<String> {
+        let ResourceHandle::Local(entry) = resource.handle() else {
+            return Err(error(
+                Code::InvalidSource,
+                "semantic description requires local content",
+            ));
+        };
+        let original = entry
+            .original_url
+            .as_ref()
+            .ok_or_else(|| error(Code::UnsafeUrl, "missing original URL"))?;
+        let mount = self
+            .assembly
+            .catalog()
+            .options()
+            .source_site_url
+            .as_ref()
+            .map(mount_url)
+            .transpose()?;
+        let mut context = berlin_document_html::FragmentContext {
+            namespace: format!("{owner}--description"),
+            ..Default::default()
+        };
+        crate::visit_resource_urls(blocks, crate::FragmentLinks::Resolve, &mut |source| {
+            context.destinations.insert(
+                source.to_owned(),
+                resolve_source_url(source, original, mount.as_ref())?.to_string(),
             );
-        }
-        if let Some(Property::Text(text)) = call.properties.get("annotation") {
-            props.insert(
-                "annotation_paragraphs".into(),
-                json!(text.split("\n\n").collect::<Vec<_>>()),
-            );
-        }
-        if key.to_string() == "berlin.featured_work@1" {
-            let Property::Resource(reference) = &call.properties["source"] else {
-                return Err(error(Code::InvalidProperty, "expected source"));
-            };
-            let resource = self.assembly.catalog().resolve_resource(reference)?;
-            let description = if let Some(blocks) = self.descriptions.get(reference.id.as_str()) {
-                let ResourceHandle::Local(entry) = resource.handle() else {
-                    return Err(error(
-                        Code::InvalidSource,
-                        "semantic description requires local content",
-                    ));
-                };
-                let original = entry
-                    .original_url
-                    .as_ref()
-                    .ok_or_else(|| error(Code::UnsafeUrl, "missing original URL"))?;
-                let mount = self
-                    .assembly
-                    .catalog()
-                    .options()
-                    .source_site_url
-                    .as_ref()
-                    .map(mount_url)
-                    .transpose()?;
-                let mut context = berlin_document_html::FragmentContext {
-                    namespace: format!("{owner}--description"),
-                    ..Default::default()
-                };
-                walk_blocks(blocks, &mut |block| {
-                    if let berlin_document::Block::Figure(figure) = block {
-                        context.destinations.insert(
-                            figure.source.clone(),
-                            resolve_source_url(&figure.source, original, mount.as_ref())?
-                                .to_string(),
-                        );
-                    }
-                    visit_block_inlines(block, &mut |inline| {
-                        let source = match inline {
-                            berlin_document::Inline::Link { destination, .. }
-                                if !destination.starts_with("mailto:")
-                                    && !destination.starts_with("tel:") =>
-                            {
-                                Some(destination)
-                            }
-                            berlin_document::Inline::Image { source, .. } => Some(source),
-                            _ => None,
-                        };
-                        if let Some(source) = source {
-                            context.destinations.insert(
-                                source.clone(),
-                                resolve_source_url(source, original, mount.as_ref())?.to_string(),
-                            );
-                        }
-                        Ok(())
-                    })
-                })?;
-                self.semantic
-                    .render_fragment(
-                        blocks,
-                        &context,
-                        None,
-                        self.assembly.catalog().limits().output_bytes,
-                    )
-                    .map_err(|e| error(Code::TemplateContextFailure, e.to_string()))?
-                    .into_string()
-            } else {
-                String::new()
-            };
-            store_slot(&self.state, &owner, "source_description", description)?;
-        }
-        if key.to_string() == "berlin.excerpt@1" {
-            let Property::Excerpt(reference) = &call.properties["source"] else {
-                return Err(error(Code::InvalidProperty, "expected excerpt"));
-            };
-            let excerpt = self.assembly.excerpt(reference)?;
-            let base = match excerpt.blocks().first() {
-                Some(berlin_document::Block::Section { level, .. }) => *level,
-                _ => 2,
-            };
-            let context = crate::excerpt_context(
-                excerpt,
-                &placement.occurrence.id,
-                heading as i8 - base as i8,
-            )?;
-            let presenter = Presenter {
-                tera: self.tera,
-                store: &self.state,
-                assembly: self.assembly,
-                site: self.site,
-            };
-            let html = self
-                .semantic
-                .render_fragment(
-                    excerpt.blocks(),
-                    &context,
-                    Some(&presenter),
-                    self.assembly.catalog().limits().output_bytes,
-                )
-                .map_err(|e| error(Code::TemplateContextFailure, e.to_string()))?
-                .into_string();
-            store_slot(&self.state, &owner, "excerpt", html)?;
-        }
+            Ok(())
+        })?;
+        self.semantic
+            .render_fragment(
+                blocks,
+                &context,
+                None,
+                self.assembly.catalog().limits().output_bytes,
+            )
+            .map(|html| html.into_string())
+            .map_err(|e| error(Code::TemplateContextFailure, e.to_string()))
+    }
+
+    fn render_excerpt(
+        &self,
+        call: &ComponentCall,
+        occurrence: &OccurrenceId,
+        heading: u8,
+    ) -> Result<()> {
+        let Property::Excerpt(reference) = &call.properties["source"] else {
+            return Err(error(Code::InvalidProperty, "expected excerpt"));
+        };
+        let excerpt = self.assembly.excerpt(reference)?;
+        let base = match excerpt.blocks().first() {
+            Some(berlin_document::Block::Section { level, .. }) => *level,
+            _ => 2,
+        };
+        let context = crate::excerpt_context(excerpt, occurrence, heading as i8 - base as i8)?;
+        let presenter = Presenter {
+            tera: self.tera,
+            store: &self.state,
+            assembly: self.assembly,
+            site: self.site,
+        };
+        let html = self
+            .semantic
+            .render_fragment(
+                excerpt.blocks(),
+                &context,
+                Some(&presenter),
+                self.assembly.catalog().limits().output_bytes,
+            )
+            .map_err(|e| error(Code::TemplateContextFailure, e.to_string()))?
+            .into_string();
+        store_slot(&self.state, &occurrence.0, "excerpt", html)
+    }
+
+    fn component_template(&self, call: &ComponentCall) -> Result<&str> {
+        let key = &call.component;
         let binding = &self.renderer.bindings.0[key];
         // Resource kinds may select only these renderer-owned names. Authored
         // kind strings are never interpolated into template paths.
-        let variant = if key.to_string() == "berlin.resource_card@1" {
+        let variant = if built_in(key, "resource_card") {
             let Property::Resource(reference) = &call.properties["resource"] else {
                 return Err(error(Code::InvalidProperty, "expected resource reference"));
             };
@@ -836,9 +966,20 @@ impl Session<'_> {
         } else {
             None
         };
-        let template = variant
+        Ok(variant
             .filter(|name| self.tera.templates.contains_key(*name))
-            .unwrap_or(&binding.template);
+            .unwrap_or(&binding.template))
+    }
+
+    fn render_component_template(
+        &self,
+        call: &ComponentCall,
+        placement: &Placement,
+        props: Value,
+        heading: u8,
+    ) -> Result<String> {
+        let owner = &placement.occurrence.id.0;
+        let template = self.component_template(call)?;
         crate::audit::audit(self.tera, template)
             .map_err(|e| template_error(Code::TemplateContextFailure, template, e))?;
         render_template(
@@ -847,13 +988,13 @@ impl Session<'_> {
             &context(
                 self.assembly,
                 self.site,
-                &owner,
+                owner,
                 heading,
-                Value::Object(props),
-                slot_metadata(&self.state, &owner)?,
+                props,
+                slot_metadata(&self.state, owner)?,
             ),
             &self.state,
-            &owner,
+            owner,
             self.assembly.catalog().limits(),
         )
         .map_err(|e| {
@@ -865,22 +1006,22 @@ impl Session<'_> {
     }
 
     fn property(&self, property: &Property) -> Result<Value> {
-        Ok(match property {
-            Property::Text(text) => Value::String(text.clone()),
-            Property::Boolean(b) => Value::Bool(*b),
-            Property::Integer(i) => (*i).into(),
-            Property::None => Value::Null,
-            Property::Source(source) => self.source(source)?,
-            Property::Resource(resource) => self.resource(resource)?,
-            Property::Excerpt(excerpt) => self.source(&excerpt.source)?,
-            Property::List(values) => Value::Array(
-                values
-                    .iter()
-                    .map(|v| self.property(v))
-                    .collect::<Result<_>>()?,
-            ),
-        })
+        match property {
+            Property::Text(text) => Ok(Value::String(text.clone())),
+            Property::Boolean(b) => Ok(Value::Bool(*b)),
+            Property::Integer(i) => Ok((*i).into()),
+            Property::None => Ok(Value::Null),
+            Property::Source(source) => self.source(source),
+            Property::Resource(resource) => self.resource(resource),
+            Property::Excerpt(excerpt) => self.source(&excerpt.source),
+            Property::List(values) => values
+                .iter()
+                .map(|value| self.property(value))
+                .collect::<Result<Vec<_>>>()
+                .map(Value::Array),
+        }
     }
+
     fn source(&self, source: &ContentRef) -> Result<Value> {
         self.resource(&ResourceRef::try_from(source)?)
     }
@@ -893,51 +1034,13 @@ impl Session<'_> {
             .map(String::as_str)
             .or_else(|| entry.original_url())
             .ok_or_else(|| error(Code::UnsafeUrl, "missing original resource URL"))?;
-        let (kind_class, kind_label) = match descriptor.kind.as_str() {
-            "repository" => ("repository", "Repository"),
-            "paper" => ("paper", "Paper"),
-            "article" => ("article", "Article"),
-            "guide" => ("guide", "Guide"),
-            "note" => ("note", "Note"),
-            "documentation" => ("documentation", "Documentation"),
-            "video" => ("video", "Video"),
-            "website" => ("website", "Website"),
-            "social_post" => ("social-post", "Social post"),
-            _ => ("custom", "Resource"),
-        };
+        let (kind_class, kind_label) = resource_kind(descriptor.kind.as_str());
         let (publisher, preview) = match entry.handle() {
             ResourceHandle::External(record) => (
                 record.resource.publisher.as_deref(),
                 record.resource.preview.clone(),
             ),
-            ResourceHandle::Local(local) => {
-                let preview = local
-                    .document()
-                    .metadata
-                    .preview
-                    .as_ref()
-                    .map(|preview| {
-                        let original = local
-                            .original_url
-                            .as_ref()
-                            .ok_or_else(|| error(Code::UnsafeUrl, "missing preview source URL"))?;
-                        let mount = self
-                            .assembly
-                            .catalog()
-                            .options()
-                            .source_site_url
-                            .as_ref()
-                            .map(mount_url)
-                            .transpose()?;
-                        Ok(ResourcePreview {
-                            url: resolve_source_url(&preview.source, original, mount.as_ref())?
-                                .to_string(),
-                            alt: preview.alt.clone(),
-                        })
-                    })
-                    .transpose()?;
-                (None, preview)
-            }
+            ResourceHandle::Local(local) => (None, self.local_preview(local)?),
         };
         let view = SourceView {
             id: &descriptor.id,
@@ -957,6 +1060,51 @@ impl Session<'_> {
         };
         serde_json::to_value(view).map_err(|e| error(Code::InvalidProperty, e.to_string()))
     }
+
+    fn local_preview(&self, local: &CatalogEntry) -> Result<Option<ResourcePreview>> {
+        local
+            .document()
+            .metadata
+            .preview
+            .as_ref()
+            .map(|preview| {
+                let original = local
+                    .original_url
+                    .as_ref()
+                    .ok_or_else(|| error(Code::UnsafeUrl, "missing preview source URL"))?;
+                let mount = self
+                    .assembly
+                    .catalog()
+                    .options()
+                    .source_site_url
+                    .as_ref()
+                    .map(mount_url)
+                    .transpose()?;
+                Ok(ResourcePreview {
+                    url: resolve_source_url(&preview.source, original, mount.as_ref())?.to_string(),
+                    alt: preview.alt.clone(),
+                })
+            })
+            .transpose()
+    }
+}
+
+fn resource_kind(kind: &str) -> (&'static str, &'static str) {
+    const KINDS: [(&str, &str, &str); 9] = [
+        ("repository", "repository", "Repository"),
+        ("paper", "paper", "Paper"),
+        ("article", "article", "Article"),
+        ("guide", "guide", "Guide"),
+        ("note", "note", "Note"),
+        ("documentation", "documentation", "Documentation"),
+        ("video", "video", "Video"),
+        ("website", "website", "Website"),
+        ("social_post", "social-post", "Social post"),
+    ];
+    KINDS
+        .iter()
+        .find_map(|&(key, class, label)| (key == kind).then_some((class, label)))
+        .unwrap_or(("custom", "Resource"))
 }
 
 struct Presenter<'a> {

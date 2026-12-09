@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+# Cargo extensions may be installed in Cargo's bin directory outside the dev shell.
+export PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
+unset CARGO_TARGET_DIR
+
+for tool in cargo cargo-llvm-cov cargo-crap jq emacs pandoc pdflatex lualatex dvisvgm; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        printf 'CRAP check requires %s on PATH. See AGENTS.md.\n' "$tool" >&2
+        exit 1
+    fi
+done
+
+report=target/crap/quality-gate.json
+mkdir -p target/crap
+cargo llvm-cov clean --locked --workspace
+cargo llvm-cov --locked --workspace --no-report -- --include-ignored
+cargo llvm-cov run --locked --no-report -p berlin_document_html --example numbered_equations > /dev/null
+cargo llvm-cov run --locked --no-report -p berlin_publication_html --example scale > /dev/null
+# Keep the instrumented examples, which cargo-llvm-cov ignores by default.
+cargo llvm-cov report --no-default-ignore-filename-regex --lcov \
+    --output-path target/crap/quality-gate.lcov
+cargo crap --lcov target/crap/quality-gate.lcov --exclude 'tests/**' \
+    --exclude 'cli/tests/**' --exclude 'cli/**/tests.rs' \
+    --exclude 'crates/*/tests/**' \
+    --missing pessimistic --format json \
+    --output "$report"
+
+jq -er --argjson limit 10 '
+    .entries
+    | if length == 0 or any(.[]; .crap | type != "number") then
+        error("Missing CRAP scores")
+      else
+        map(select(.crap > $limit)) as $overages
+        | if $overages == [] then
+            "CRAP check passed. Highest score \(map(.crap) | max), limit \($limit)."
+          else
+            ("CRAP check failed. Scores must be at or below \($limit).\n" +
+             ($overages | map("\(.file):\(.line): \(.function) scored \(.crap)\n") | join("")))
+            | halt_error(1)
+          end
+      end
+' "$report"

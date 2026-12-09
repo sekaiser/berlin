@@ -1,13 +1,26 @@
 //! Orchestrates opt-in composed outputs. Source/catalog resolution remains pure;
 //! only the caller's transaction-owned staging root receives generated files.
+use super::{
+    ExecutionOptions,
+    receipt::ConsumedInput,
+    theme::{PreparedAssets, ThemeSnapshot},
+};
 use crate::project::Project;
 use anyhow::{Context, Error};
 use berlin_core::WebsiteConfig;
 use berlin_publication::{
-    ComponentRegistry, PublicationAssembly, TextConfig, canonical_bytes, input_digest,
+    ComponentRegistry, PublicationAssembly, PublicationLimits, SiteAssembly, TextConfig,
+    canonical_bytes, fingerprint, input_digest,
 };
-use berlin_publication_html::{HtmlBindings, PublicationHtmlRenderer, PublicationSite};
-use std::path::Path;
+use berlin_publication_html::{
+    HtmlBindings, HtmlPublication, HtmlSite, PublicationHtmlRenderer, PublicationSite,
+    SiteHtmlOptions, SiteManifest,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Run after all staged writes and optional production rewrites, never against
 /// installed output. Input evidence remains the snapshots supplied by renderers;
@@ -24,10 +37,7 @@ pub(super) fn finalize_manifest(
         "publication.json"
     };
     let manifest_path = output.join(filename);
-    if std::fs::metadata(&manifest_path)?.len() > limits.output_bytes as u64 {
-        anyhow::bail!("publication manifest exceeds output limit");
-    }
-    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    let mut manifest = read_manifest(&manifest_path, limits)?;
     let publication = if text {
         manifest
             .get_mut("publication")
@@ -35,28 +45,53 @@ pub(super) fn finalize_manifest(
     } else {
         &mut manifest
     };
-    let files = super::release::inventory(output)?;
-    if files.len() > limits.occurrences {
-        anyhow::bail!("publication output file count exceeded");
-    }
     let processing = if production {
         "berlin-production/v1"
     } else {
         "berlin-development/v1"
     };
-    let evidence = berlin_publication::OutputEvidence {
+    let evidence = output_evidence(output, filename, processing, limits)?;
+    update_manifest(publication, processing, evidence)?;
+    write_manifest(&manifest_path, &manifest, limits)
+}
+
+fn read_manifest(path: &Path, limits: &PublicationLimits) -> Result<serde_json::Value, Error> {
+    if fs::metadata(path)?.len() > limits.output_bytes as u64 {
+        anyhow::bail!("publication manifest exceeds output limit");
+    }
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+fn output_evidence(
+    directory: &Path,
+    manifest_name: &str,
+    processing: &str,
+    limits: &PublicationLimits,
+) -> Result<berlin_publication::OutputEvidence, Error> {
+    let files = super::release::inventory(directory)?;
+    if files.len() > limits.occurrences {
+        anyhow::bail!("publication output file count exceeded");
+    }
+    Ok(berlin_publication::OutputEvidence {
         policy: "all-files-except-own-manifest/v1".into(),
         processing: processing.into(),
         files: files
             .into_iter()
-            .filter(|file| file.path != filename)
+            .filter(|file| file.path != manifest_name)
             .map(|file| berlin_publication::OutputFile {
                 path: file.path,
                 bytes: file.bytes,
                 sha256: file.sha256,
             })
             .collect(),
-    };
+    })
+}
+
+fn update_manifest(
+    publication: &mut serde_json::Value,
+    processing: &str,
+    evidence: berlin_publication::OutputEvidence,
+) -> Result<(), Error> {
     let existing_processing = publication
         .get("output")
         .and_then(|output| output.get("processing"))
@@ -83,33 +118,59 @@ pub(super) fn finalize_manifest(
     };
     publication["output"] = serde_json::to_value(evidence)?;
     publication["render_input_fingerprint"] = fingerprint;
+
+    Ok(())
+}
+
+fn write_manifest(
+    path: &Path,
+    manifest: &serde_json::Value,
+    limits: &PublicationLimits,
+) -> Result<(), Error> {
     let mut bytes = berlin_publication::BoundedWriter::new(limits.output_bytes);
-    serde_json::to_writer(&mut bytes, &manifest)?;
-    std::fs::write(manifest_path, bytes.into_bytes())?;
+    serde_json::to_writer(&mut bytes, manifest)?;
+    fs::write(path, bytes.into_bytes())?;
     Ok(())
 }
 
 pub(super) fn site(
     project: &Project,
-    assembly: &berlin_publication::SiteAssembly,
+    assembly: &SiteAssembly,
     config: &WebsiteConfig,
     output: &Path,
-    options: super::ExecutionOptions,
-    consumed_inputs: &mut Vec<super::receipt::ConsumedInput>,
-    assets: &[(std::path::PathBuf, Vec<u8>)],
+    options: ExecutionOptions,
+    consumed_inputs: &mut Vec<ConsumedInput>,
+    assets: &[(PathBuf, Vec<u8>)],
 ) -> Result<(), Error> {
     if let Some(settings) = &config.giscus {
         settings.validate().map_err(anyhow::Error::msg)?;
     }
-    let theme = match config.theme.as_deref() {
-        Some(selected) => super::theme::Theme::load(project.root(), selected)?,
-        None => super::theme::Theme::project_only(project.root())?,
+    let theme = HtmlTheme::capture(project, config, consumed_inputs)?;
+    let mut result = theme.renderer.render_site(
+        assembly,
+        &ComponentRegistry::builtins(),
+        &publication_site(config, "site requires a destination URL")?,
+        &site_options(config),
+    )?;
+    rewrite_site_links(&mut result, config, assembly.catalog().limits())?;
+    let staging = HtmlStaging {
+        project,
+        output,
+        options,
+        assets,
     };
-    let snapshot = theme.snapshot()?;
-    consumed_inputs.extend(snapshot.template_inputs());
-    let renderer =
-        PublicationHtmlRenderer::new(snapshot.component_templates()?, HtmlBindings::builtins())?;
-    let html_options = berlin_publication_html::SiteHtmlOptions {
+    let prepared = staging.prepare_assets(
+        &theme.snapshot,
+        &result.stylesheets,
+        result.files.keys().map(PathBuf::from),
+        consumed_inputs,
+    )?;
+    record_site_inputs(&mut result.manifest, config, consumed_inputs)?;
+    staging.write(prepared, result.files, &result.manifest)
+}
+
+fn site_options(config: &WebsiteConfig) -> SiteHtmlOptions {
+    SiteHtmlOptions {
         rss: config.rss,
         description: config.description.clone(),
         github: config.profiles.github.as_ref().map(ToString::to_string),
@@ -124,76 +185,43 @@ pub(super) fn site(
                 theme: settings.theme.as_ref().map(ToString::to_string),
             }
         }),
-    };
-    let mut result = renderer.render_site(
-        assembly,
-        &ComponentRegistry::builtins(),
-        &PublicationSite {
-            url: config
-                .url
-                .as_ref()
-                .context("site requires a destination URL")?
-                .to_string(),
-            title: config.title.clone(),
-            author: config.author.clone(),
-        },
-        &html_options,
-    )?;
-    if config.external_links_new_tab {
-        for (path, bytes) in &mut result.files {
-            if path.ends_with(".html") {
-                let html = std::str::from_utf8(bytes)?;
-                *bytes = super::links::open_external_in_new_tabs_bounded(
-                    html,
-                    config
-                        .url
-                        .as_ref()
-                        .context("external links require a site URL")?,
-                    assembly.catalog().limits().output_bytes,
-                )?
-                .into_bytes();
-            }
-        }
     }
-    let cache = (!options.dry_run && !options.no_cache)
-        .then(|| super::cache::ArtifactCache::new(project.root()));
-    let prepared_assets = snapshot.prepare_assets(&result.stylesheets, cache.as_ref())?;
-    consumed_inputs.extend_from_slice(prepared_assets.consumed_inputs());
-    let mut paths = prepared_assets.output_paths();
-    paths.extend(result.files.keys().map(std::path::PathBuf::from));
-    paths.insert("publication.json".into());
-    validate_assets(&paths, assets)?;
-    if !options.dry_run {
-        validate_staged_assets(output, &paths, assets)?;
+}
+
+fn rewrite_site_links(
+    site: &mut HtmlSite,
+    config: &WebsiteConfig,
+    limits: &PublicationLimits,
+) -> Result<(), Error> {
+    if !config.external_links_new_tab {
+        return Ok(());
     }
-    result.manifest.render_inputs.extend(
-        consumed_inputs
-            .iter()
-            .map(|input| (input.logical_name.clone(), input.sha256.clone())),
-    );
-    result.manifest.render_input_fingerprint = berlin_publication::fingerprint(
+    let pages = site
+        .files
+        .iter_mut()
+        .filter(|(path, _)| path.ends_with(".html"));
+    for (_, bytes) in pages {
+        let html = std::str::from_utf8(bytes)?;
+        *bytes =
+            rewrite_links(html, config, "external links require a site URL", limits)?.into_bytes();
+    }
+    Ok(())
+}
+
+fn record_site_inputs(
+    manifest: &mut SiteManifest,
+    config: &WebsiteConfig,
+    inputs: &[ConsumedInput],
+) -> Result<(), Error> {
+    manifest.render_inputs.extend(input_digests(inputs));
+    manifest.render_input_fingerprint = fingerprint(
         "resource-site-operational-input/v1",
         &(
-            &result.manifest.render_input_fingerprint,
-            &result.manifest.render_inputs,
+            &manifest.render_input_fingerprint,
+            &manifest.render_inputs,
             config,
         ),
     )?;
-    if options.dry_run {
-        return Ok(());
-    }
-    std::fs::create_dir_all(output)?;
-    prepared_assets.write(output)?;
-    for (path, bytes) in result.files {
-        let path = output.join(path);
-        std::fs::create_dir_all(path.parent().context("site file has no parent")?)?;
-        std::fs::write(path, bytes)?;
-    }
-    std::fs::write(
-        output.join("publication.json"),
-        canonical_bytes(&result.manifest)?,
-    )?;
-    write_assets(output, assets)?;
     Ok(())
 }
 
@@ -206,15 +234,10 @@ pub(super) fn text(
 ) -> Result<Vec<berlin_document_linkedin::LinkedInDraftDiagnostic>, Error> {
     let mut result =
         berlin_publication_text::render(assembly, &ComponentRegistry::builtins(), config)?;
-    let mut inputs = consumed_inputs
-        .iter()
-        .map(|input| (input.logical_name.clone(), input.sha256.clone()))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    inputs.insert(
-        "composition/catalog".into(),
-        assembly.catalog().input_digest().into(),
-    );
-    result.manifest.publication.record_inputs(inputs)?;
+    result
+        .manifest
+        .publication
+        .record_inputs(composition_inputs(assembly, consumed_inputs))?;
     if dry_run {
         return Ok(result.manifest.diagnostics);
     }
@@ -238,71 +261,173 @@ pub(super) fn website(
     if config.rss {
         anyhow::bail!("RSS requires a multi-page site composition, such as notebook()");
     }
-    let theme = match config.theme.as_deref() {
-        Some(selected) => super::theme::Theme::load(project.root(), selected)?,
-        None => super::theme::Theme::project_only(project.root())?,
-    };
-    let snapshot = theme.snapshot()?;
-    consumed_inputs.extend(snapshot.template_inputs());
-    let renderer =
-        PublicationHtmlRenderer::new(snapshot.component_templates()?, HtmlBindings::builtins())?;
-    let mut result = renderer.render(
+    let theme = HtmlTheme::capture(project, config, consumed_inputs)?;
+    let mut result = theme.renderer.render(
         assembly,
         &ComponentRegistry::builtins(),
-        &PublicationSite {
-            url: config
-                .url
-                .as_ref()
-                .context("composable website requires a destination URL")?
-                .to_string(),
-            title: config.title.clone(),
-            author: config.author.clone(),
-        },
+        &publication_site(config, "composable website requires a destination URL")?,
     )?;
+    configure_page(&mut result, config, assembly.catalog().limits())?;
+    let staging = HtmlStaging {
+        project,
+        output,
+        options,
+        assets,
+    };
+    let prepared = staging.prepare_assets(
+        &theme.snapshot,
+        &result.stylesheets,
+        ["index.html".into()],
+        consumed_inputs,
+    )?;
+    result
+        .manifest
+        .record_inputs(composition_inputs(assembly, consumed_inputs))?;
+    staging.write(prepared, [("index.html", result.html)], &result.manifest)
+}
+
+fn configure_page(
+    result: &mut HtmlPublication,
+    config: &WebsiteConfig,
+    limits: &PublicationLimits,
+) -> Result<(), Error> {
     if config.external_links_new_tab {
-        result.html = super::links::open_external_in_new_tabs_bounded(
+        result.html = rewrite_links(
             &result.html,
-            config
-                .url
-                .as_ref()
-                .context("external links require a website URL")?,
-            assembly.catalog().limits().output_bytes,
+            config,
+            "external links require a website URL",
+            limits,
         )?;
     }
-    result.manifest.configuration_digest = berlin_publication::fingerprint(
+    result.manifest.configuration_digest = fingerprint(
         "website-config/v1",
         &(&result.manifest.configuration_digest, config),
     )?;
-    let cache = (!options.dry_run && !options.no_cache)
-        .then(|| super::cache::ArtifactCache::new(project.root()));
-    let prepared_assets = snapshot.prepare_assets(&result.stylesheets, cache.as_ref())?;
-    consumed_inputs.extend_from_slice(prepared_assets.consumed_inputs());
-    let mut paths = prepared_assets.output_paths();
-    paths.extend(["index.html".into(), "publication.json".into()]);
-    validate_assets(&paths, assets)?;
-    if !options.dry_run {
-        validate_staged_assets(output, &paths, assets)?;
-    }
-    let mut inputs = consumed_inputs
-        .iter()
-        .map(|input| (input.logical_name.clone(), input.sha256.clone()))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    inputs.insert(
+    Ok(())
+}
+
+fn publication_site(
+    config: &WebsiteConfig,
+    missing_url: &'static str,
+) -> Result<PublicationSite, Error> {
+    Ok(PublicationSite {
+        url: config.url.as_ref().context(missing_url)?.to_string(),
+        title: config.title.clone(),
+        author: config.author.clone(),
+    })
+}
+
+fn rewrite_links(
+    html: &str,
+    config: &WebsiteConfig,
+    missing_url: &'static str,
+    limits: &PublicationLimits,
+) -> Result<String, Error> {
+    super::links::open_external_in_new_tabs_bounded(
+        html,
+        config.url.as_ref().context(missing_url)?,
+        limits.output_bytes,
+    )
+}
+
+fn composition_inputs(
+    assembly: &PublicationAssembly,
+    inputs: &[ConsumedInput],
+) -> BTreeMap<String, String> {
+    let mut digests: BTreeMap<_, _> = input_digests(inputs).collect();
+    digests.insert(
         "composition/catalog".into(),
         assembly.catalog().input_digest().into(),
     );
-    result.manifest.record_inputs(inputs)?;
-    if options.dry_run {
-        return Ok(());
+    digests
+}
+
+fn input_digests(inputs: &[ConsumedInput]) -> impl Iterator<Item = (String, String)> {
+    inputs
+        .iter()
+        .map(|input| (input.logical_name.clone(), input.sha256.clone()))
+}
+
+struct HtmlTheme {
+    snapshot: ThemeSnapshot,
+    renderer: PublicationHtmlRenderer,
+}
+
+impl HtmlTheme {
+    fn capture(
+        project: &Project,
+        config: &WebsiteConfig,
+        inputs: &mut Vec<ConsumedInput>,
+    ) -> Result<Self, Error> {
+        let theme = match config.theme.as_deref() {
+            Some(selected) => super::theme::Theme::load(project.root(), selected)?,
+            None => super::theme::Theme::project_only(project.root())?,
+        };
+        let snapshot = theme.snapshot()?;
+        inputs.extend(snapshot.template_inputs());
+        let renderer = PublicationHtmlRenderer::new(
+            snapshot.component_templates()?,
+            HtmlBindings::builtins(),
+        )?;
+        Ok(Self { snapshot, renderer })
     }
-    std::fs::create_dir_all(output)?;
-    prepared_assets.write(output)?;
-    std::fs::write(output.join("index.html"), result.html)?;
-    std::fs::write(
-        output.join("publication.json"),
-        canonical_bytes(&result.manifest)?,
-    )?;
-    write_assets(output, assets)?;
+}
+
+struct HtmlStaging<'a> {
+    project: &'a Project,
+    output: &'a Path,
+    options: ExecutionOptions,
+    assets: &'a [(PathBuf, Vec<u8>)],
+}
+
+impl HtmlStaging<'_> {
+    fn prepare_assets(
+        &self,
+        snapshot: &ThemeSnapshot,
+        stylesheets: &BTreeSet<String>,
+        pages: impl IntoIterator<Item = PathBuf>,
+        consumed_inputs: &mut Vec<ConsumedInput>,
+    ) -> Result<PreparedAssets, Error> {
+        let cache = (!self.options.dry_run && !self.options.no_cache)
+            .then(|| super::cache::ArtifactCache::new(self.project.root()));
+        let prepared = snapshot.prepare_assets(stylesheets, cache.as_ref())?;
+        consumed_inputs.extend_from_slice(prepared.consumed_inputs());
+        let mut paths = prepared.output_paths();
+        paths.extend(pages);
+        paths.insert("publication.json".into());
+        validate_assets(&paths, self.assets)?;
+        if !self.options.dry_run {
+            validate_staged_assets(self.output, &paths, self.assets)?;
+        }
+        Ok(prepared)
+    }
+
+    fn write(
+        &self,
+        prepared: PreparedAssets,
+        pages: impl IntoIterator<Item = (impl AsRef<Path>, impl AsRef<[u8]>)>,
+        manifest: &impl serde::Serialize,
+    ) -> Result<(), Error> {
+        if self.options.dry_run {
+            return Ok(());
+        }
+        fs::create_dir_all(self.output)?;
+        prepared.write(self.output)?;
+        for (page, bytes) in pages {
+            write_page(self.output, page.as_ref(), bytes.as_ref())?;
+        }
+        fs::write(
+            self.output.join("publication.json"),
+            canonical_bytes(manifest)?,
+        )?;
+        write_assets(self.output, self.assets)
+    }
+}
+
+fn write_page(output: &Path, relative_path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let path = output.join(relative_path);
+    fs::create_dir_all(path.parent().context("site file has no parent")?)?;
+    fs::write(path, bytes)?;
     Ok(())
 }
 

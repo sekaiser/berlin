@@ -88,12 +88,22 @@ pub enum BerlinSubcommand {
     State(super::state::Action),
     RenderDiagram(super::diagram::Options),
     Announcement(super::announcement::Action),
-    Release(ReleaseFlags),
-    ReleasePlan(String),
-    ReleaseDiff(ReleaseDiffFlags),
-    ReleaseDrafts(ReleaseDraftsFlags),
+    Release(ReleaseCommand),
+    Workspace(WorkspaceCommand),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReleaseCommand {
+    Prepare(ReleaseFlags),
+    Plan(String),
+    Diff(ReleaseDiffFlags),
+    Drafts(ReleaseDraftsFlags),
     Publish(PublishFlags),
-    Publication(PublicationFlags),
+    Inspect(PublicationFlags),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkspaceCommand {
     Build(BuildFlags),
     Plan(PlanFlags),
     Check(CheckFlags),
@@ -323,7 +333,27 @@ fn pipeline_arg(help: &'static str) -> Arg {
 
 pub fn flags_from_vec(args: Vec<String>) -> clap::error::Result<Flags> {
     let matches = clap_root().try_get_matches_from(args)?;
-    let log_level = if matches.get_flag("quiet") {
+    let (name, subcommand_args) = matches.subcommand().expect("subcommand is required");
+    let subcommand = parse_command(name, subcommand_args);
+    Ok(Flags {
+        pipeline_files: [&matches, subcommand_args]
+            .into_iter()
+            .flat_map(|args| {
+                args.try_get_many::<std::path::PathBuf>("pipeline-file")
+                    .ok()
+                    .flatten()
+                    .into_iter()
+                    .flatten()
+            })
+            .cloned()
+            .collect(),
+        subcommand,
+        log_level: log_level(&matches),
+    })
+}
+
+fn log_level(matches: &clap::ArgMatches) -> Option<Level> {
+    if matches.get_flag("quiet") {
         Some(Level::Error)
     } else {
         match matches.get_one::<String>("log-level").map(String::as_str) {
@@ -331,14 +361,30 @@ pub fn flags_from_vec(args: Vec<String>) -> clap::error::Result<Flags> {
             Some("info") => Some(Level::Info),
             _ => None,
         }
-    };
+    }
+}
 
-    let subcommand = match matches.subcommand().expect("subcommand is required") {
+fn parse_command(name: &str, args: &clap::ArgMatches) -> BerlinSubcommand {
+    match (name, args) {
         ("review", args) => BerlinSubcommand::Review(super::review::parse(args)),
         ("render-diagram", args) => BerlinSubcommand::RenderDiagram(super::diagram::parse(args)),
         ("state", args) => BerlinSubcommand::State(super::state::parse(args)),
         ("announcement", args) => BerlinSubcommand::Announcement(super::announcement::parse(args)),
-        ("release", args) => BerlinSubcommand::Release(ReleaseFlags {
+        (
+            "release" | "release-plan" | "release-diff" | "release-drafts" | "publish"
+            | "publication",
+            _,
+        ) => BerlinSubcommand::Release(parse_release(name, args)),
+        ("build" | "plan" | "check" | "serve", _) => {
+            BerlinSubcommand::Workspace(parse_workspace(name, args))
+        }
+        _ => unreachable!("Clap only returns registered subcommands"),
+    }
+}
+
+fn parse_release(name: &str, args: &clap::ArgMatches) -> ReleaseCommand {
+    match name {
+        "release" => ReleaseCommand::Prepare(ReleaseFlags {
             no_cache: args.get_flag("no-cache"),
             allow_tex: args.get_flag("allow-tex"),
             pipeline: selected_pipeline(args),
@@ -347,71 +393,56 @@ pub fn flags_from_vec(args: Vec<String>) -> clap::error::Result<Flags> {
                 .get_one::<std::path::PathBuf>("from-directory")
                 .cloned(),
         }),
-        ("release-plan", args) => {
-            BerlinSubcommand::ReleasePlan(args.get_one::<String>("release").unwrap().clone())
-        }
-        ("release-diff", args) => BerlinSubcommand::ReleaseDiff(ReleaseDiffFlags {
+        "release-plan" => ReleaseCommand::Plan(args.get_one::<String>("release").unwrap().clone()),
+        "release-diff" => ReleaseCommand::Diff(ReleaseDiffFlags {
             before: args.get_one::<String>("before").unwrap().clone(),
             after: args.get_one::<String>("after").unwrap().clone(),
             json: args.get_flag("json"),
         }),
-        ("release-drafts", args) => BerlinSubcommand::ReleaseDrafts(ReleaseDraftsFlags {
+        "release-drafts" => ReleaseCommand::Drafts(ReleaseDraftsFlags {
             before: args.get_one::<String>("before").unwrap().clone(),
             after: args.get_one::<String>("after").unwrap().clone(),
             json: args.get_flag("json"),
             output: args.get_one::<std::path::PathBuf>("output").cloned(),
         }),
-        ("publish", args) => BerlinSubcommand::Publish(PublishFlags {
+        "publish" => ReleaseCommand::Publish(PublishFlags {
             release: args.get_one::<String>("release").unwrap().clone(),
             confirm: args.get_one::<String>("confirm").unwrap().clone(),
         }),
-        ("publication", args) => BerlinSubcommand::Publication(PublicationFlags {
+        "publication" => ReleaseCommand::Inspect(PublicationFlags {
             release: args.get_one::<String>("release").unwrap().clone(),
             refresh: args.get_flag("refresh"),
         }),
-        ("build", args) => BerlinSubcommand::Build(BuildFlags {
+        _ => unreachable!("not a release command"),
+    }
+}
+
+fn parse_workspace(name: &str, args: &clap::ArgMatches) -> WorkspaceCommand {
+    match name {
+        "build" => WorkspaceCommand::Build(BuildFlags {
             no_cache: args.get_flag("no-cache"),
             allow_tex: args.get_flag("allow-tex"),
             dry_run: args.get_flag("dry-run"),
             production: args.get_flag("production"),
             pipeline: selected_pipeline(args),
         }),
-        ("plan", args) => BerlinSubcommand::Plan(PlanFlags {
+        "plan" => WorkspaceCommand::Plan(PlanFlags {
             json: args.get_flag("json"),
             pipeline: selected_pipeline(args),
         }),
-        ("check", args) => BerlinSubcommand::Check(CheckFlags {
+        "check" => WorkspaceCommand::Check(CheckFlags {
             json: args.get_flag("json"),
             pipeline: selected_pipeline(args),
         }),
-        ("serve", args) => BerlinSubcommand::Serve(ServeFlags {
+        "serve" => WorkspaceCommand::Serve(ServeFlags {
             pipeline: selected_pipeline(args),
             no_cache: args.get_flag("no-cache"),
             allow_tex: args.get_flag("allow-tex"),
             port: *args.get_one::<u16>("port").expect("port has a default"),
             watch: args.get_flag("watch"),
         }),
-        _ => unreachable!("Clap only returns registered subcommands"),
-    };
-
-    Ok(Flags {
-        pipeline_files: [
-            &matches,
-            matches.subcommand().expect("subcommand is required").1,
-        ]
-        .into_iter()
-        .flat_map(|args| {
-            args.try_get_many::<std::path::PathBuf>("pipeline-file")
-                .ok()
-                .flatten()
-                .into_iter()
-                .flatten()
-        })
-        .cloned()
-        .collect(),
-        subcommand,
-        log_level,
-    })
+        _ => unreachable!("not a workspace command"),
+    }
 }
 
 fn selected_pipeline(args: &clap::ArgMatches) -> String {
@@ -431,12 +462,12 @@ mod tests {
             parse(vec!["bln", "release-drafts", "old", "new"])
                 .unwrap()
                 .subcommand,
-            BerlinSubcommand::ReleaseDrafts(ReleaseDraftsFlags {
+            BerlinSubcommand::Release(ReleaseCommand::Drafts(ReleaseDraftsFlags {
                 before: "old".into(),
                 after: "new".into(),
                 json: false,
                 output: None
-            })
+            }))
         );
         assert_eq!(
             parse(vec![
@@ -450,12 +481,12 @@ mod tests {
             ])
             .unwrap()
             .subcommand,
-            BerlinSubcommand::ReleaseDrafts(ReleaseDraftsFlags {
+            BerlinSubcommand::Release(ReleaseCommand::Drafts(ReleaseDraftsFlags {
                 before: "old".into(),
                 after: "new".into(),
                 json: true,
                 output: Some("review".into())
-            })
+            }))
         );
         for args in [
             vec!["bln", "release-drafts"],
@@ -479,11 +510,11 @@ mod tests {
             let flags = flags_from_vec(args.into_iter().map(String::from).collect()).unwrap();
             assert_eq!(
                 flags.subcommand,
-                BerlinSubcommand::ReleaseDiff(ReleaseDiffFlags {
+                BerlinSubcommand::Release(ReleaseCommand::Diff(ReleaseDiffFlags {
                     before: "before".into(),
                     after: "after".into(),
                     json,
-                })
+                }))
             );
         }
         for args in [
@@ -546,10 +577,10 @@ mod tests {
         let defaults = flags_from_vec(vec!["bln".into(), "check".into()]).unwrap();
         assert_eq!(
             defaults.subcommand,
-            BerlinSubcommand::Check(CheckFlags {
+            BerlinSubcommand::Workspace(WorkspaceCommand::Check(CheckFlags {
                 json: false,
                 pipeline: "site".into()
-            })
+            }))
         );
         let flags = flags_from_vec(
             ["bln", "check", "--pipeline", "notebook", "--json"]
@@ -559,10 +590,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             flags.subcommand,
-            BerlinSubcommand::Check(CheckFlags {
+            BerlinSubcommand::Workspace(WorkspaceCommand::Check(CheckFlags {
                 json: true,
                 pipeline: "notebook".into()
-            })
+            }))
         );
         assert!(flags_from_vec(["bln", "check", "--dry-run"].map(String::from).to_vec()).is_err());
     }
@@ -588,11 +619,11 @@ mod tests {
 
         assert!(matches!(
             without_watch.subcommand,
-            BerlinSubcommand::Serve(ServeFlags { watch: false, .. })
+            BerlinSubcommand::Workspace(WorkspaceCommand::Serve(ServeFlags { watch: false, .. }))
         ));
         assert!(matches!(
             with_watch.subcommand,
-            BerlinSubcommand::Serve(ServeFlags { watch: true, .. })
+            BerlinSubcommand::Workspace(WorkspaceCommand::Serve(ServeFlags { watch: true, .. }))
         ));
     }
 
@@ -615,11 +646,11 @@ mod tests {
 
         assert!(matches!(
             flags.subcommand,
-            BerlinSubcommand::Build(BuildFlags {
+            BerlinSubcommand::Workspace(WorkspaceCommand::Build(BuildFlags {
                 dry_run: true,
                 pipeline,
                 ..
-            }) if pipeline == "org"
+            })) if pipeline == "org"
         ));
     }
 }

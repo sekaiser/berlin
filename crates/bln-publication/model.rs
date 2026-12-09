@@ -352,72 +352,81 @@ impl Budget {
         match value {
             Property::Text(text) => self.string(text, limits),
             Property::Source(source) => self.source(source, limits),
-            Property::Resource(reference) => {
-                self.string(reference.id.as_str(), limits)?;
-                for hash in [
-                    &reference.expected_revision,
-                    &reference.expected_source_hash,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if hash.len() != 64
-                        || !hash
-                            .bytes()
-                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                    {
-                        return Err(Diagnostic::new(
-                            Code::InvalidProperty,
-                            Stage::Construction,
-                            "resource pins must be lowercase SHA-256 digests",
-                        ));
-                    }
-                    self.string(hash, limits)?;
-                }
-                Ok(())
-            }
-            Property::Excerpt(excerpt) => {
-                self.source(&excerpt.source, limits)?;
-                match &excerpt.section {
-                    Some(section) => self.string(section, limits),
-                    None => Ok(()),
-                }
-            }
-            Property::List(values) => {
-                if values.len() > limits.query_sources {
-                    return Err(Diagnostic::new(
-                        Code::ResourceLimit,
-                        Stage::Construction,
-                        "property list budget exceeded",
-                    ));
-                }
-                for value in values {
-                    self.property(value, limits, depth + 1)?;
-                }
-                Ok(())
-            }
+            Property::Resource(reference) => self.resource(reference, limits),
+            Property::Excerpt(excerpt) => self.excerpt(excerpt, limits),
+            Property::List(values) => self.list(values, limits, depth),
             Property::Boolean(_) | Property::Integer(_) | Property::None => self.bytes(8, limits),
         }
     }
+
+    fn excerpt(&mut self, excerpt: &ExcerptRef, limits: &PublicationLimits) -> Result<()> {
+        self.source(&excerpt.source, limits)?;
+        match &excerpt.section {
+            Some(section) => self.string(section, limits),
+            None => Ok(()),
+        }
+    }
+
+    fn resource(
+        &mut self,
+        reference: &crate::ResourceRef,
+        limits: &PublicationLimits,
+    ) -> Result<()> {
+        self.string(reference.id.as_str(), limits)?;
+        self.pins(
+            [
+                &reference.expected_revision,
+                &reference.expected_source_hash,
+            ],
+            limits,
+            "resource pins must be lowercase SHA-256 digests",
+        )
+    }
+
+    fn list(
+        &mut self,
+        values: &[Property],
+        limits: &PublicationLimits,
+        depth: usize,
+    ) -> Result<()> {
+        if values.len() > limits.query_sources {
+            return Err(Diagnostic::new(
+                Code::ResourceLimit,
+                Stage::Construction,
+                "property list budget exceeded",
+            ));
+        }
+        for value in values {
+            self.property(value, limits, depth + 1)?;
+        }
+        Ok(())
+    }
+
     fn source(&mut self, source: &ContentRef, limits: &PublicationLimits) -> Result<()> {
         identifier(&source.id.0)?;
         self.string(&source.id.0, limits)?;
-        for hash in [
-            &source.expected_source_hash,
-            &source.expected_document_digest,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if hash.len() != 64
-                || !hash
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            {
+        self.pins(
+            [
+                &source.expected_source_hash,
+                &source.expected_document_digest,
+            ],
+            limits,
+            "expected digest must be lowercase hexadecimal SHA-256",
+        )
+    }
+
+    fn pins(
+        &mut self,
+        pins: [&Option<String>; 2],
+        limits: &PublicationLimits,
+        diagnostic: &'static str,
+    ) -> Result<()> {
+        for hash in pins.into_iter().flatten() {
+            if !crate::resources::valid_sha256(hash) {
                 return Err(Diagnostic::new(
                     Code::InvalidProperty,
                     Stage::Construction,
-                    "expected digest must be lowercase hexadecimal SHA-256",
+                    diagnostic,
                 ));
             }
             self.string(hash, limits)?;

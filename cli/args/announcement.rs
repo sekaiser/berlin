@@ -14,7 +14,7 @@ pub struct Source {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
-    LinkedIn(LinkedInAction),
+    Delivery(DeliveryAction),
     Preview {
         source: Source,
     },
@@ -26,16 +26,6 @@ pub enum Action {
         document: String,
         output: PathBuf,
         updated: bool,
-    },
-    Deliver {
-        source: Source,
-        confirm: String,
-        token_env: Option<String>,
-    },
-    Reconcile {
-        review: String,
-        draft: u64,
-        token_env: String,
     },
     Review {
         source: Source,
@@ -52,6 +42,21 @@ pub enum Action {
         account: Option<String>,
         document: Option<String>,
         json: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeliveryAction {
+    LinkedIn(LinkedInAction),
+    Deliver {
+        source: Source,
+        confirm: String,
+        token_env: Option<String>,
+    },
+    Reconcile {
+        review: String,
+        draft: u64,
+        token_env: String,
     },
 }
 
@@ -136,7 +141,9 @@ fn source(args: &ArgMatches) -> Source {
 
 pub(super) fn parse(args: &ArgMatches) -> Action {
     match args.subcommand().expect("required action") {
-        ("linkedin", args) => Action::LinkedIn(linkedin::parse(args)),
+        (name @ ("linkedin" | "deliver" | "reconcile"), args) => {
+            Action::Delivery(parse_delivery(name, args))
+        }
         ("preview", args) => Action::Preview {
             source: source(args),
         },
@@ -148,16 +155,6 @@ pub(super) fn parse(args: &ArgMatches) -> Action {
             document: args.get_one::<String>("document").unwrap().clone(),
             output: args.get_one::<PathBuf>("output").unwrap().clone(),
             updated: args.get_flag("updated"),
-        },
-        ("deliver", args) => Action::Deliver {
-            source: source(args),
-            confirm: args.get_one::<String>("confirm").unwrap().clone(),
-            token_env: args.get_one::<String>("token-env").cloned(),
-        },
-        ("reconcile", args) => Action::Reconcile {
-            review: args.get_one::<String>("review").unwrap().clone(),
-            draft: *args.get_one::<u64>("draft").unwrap(),
-            token_env: args.get_one::<String>("token-env").unwrap().clone(),
         },
         ("review", args) => Action::Review {
             source: source(args),
@@ -176,6 +173,23 @@ pub(super) fn parse(args: &ArgMatches) -> Action {
             json: args.get_flag("json"),
         },
         _ => unreachable!(),
+    }
+}
+
+fn parse_delivery(name: &str, args: &ArgMatches) -> DeliveryAction {
+    match name {
+        "linkedin" => DeliveryAction::LinkedIn(linkedin::parse(args)),
+        "deliver" => DeliveryAction::Deliver {
+            source: source(args),
+            confirm: args.get_one::<String>("confirm").unwrap().clone(),
+            token_env: args.get_one::<String>("token-env").cloned(),
+        },
+        "reconcile" => DeliveryAction::Reconcile {
+            review: args.get_one::<String>("review").unwrap().clone(),
+            draft: *args.get_one::<u64>("draft").unwrap(),
+            token_env: args.get_one::<String>("token-env").unwrap().clone(),
+        },
+        _ => unreachable!("not a delivery action"),
     }
 }
 

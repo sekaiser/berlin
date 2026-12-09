@@ -48,91 +48,116 @@ pub(super) fn output_names(sources: &[super::SourceFile]) -> Result<Vec<String>,
 }
 
 pub(crate) fn snapshot_files(root: &Path, files: &[PathBuf]) -> Result<Vec<Input>, Error> {
-    let mut inputs = Vec::new();
-    let mut total = 0;
+    let mut snapshot = InputSnapshot::default();
     for file in files {
-        let relative = file.strip_prefix(root)?.to_path_buf();
-        if relative
-            .components()
-            .any(|part| !matches!(part, std::path::Component::Normal(_)))
-            || !file.canonicalize()?.starts_with(root.canonicalize()?)
-        {
-            bail!("diagram input escapes its declared root");
-        }
-        if relative.components().next().is_some_and(|c| {
-            c.as_os_str()
-                .to_string_lossy()
-                .starts_with("berlin-artwork")
-        }) {
-            bail!("berlin-artwork is reserved for compiler scratch files");
-        }
+        let relative = declared_input_path(root, file)?;
+        check_reserved_name(&relative)?;
         let bytes = read_bounded(file, 32 * 1024 * 1024)?;
-        total += bytes.len();
-        if total > 64 * 1024 * 1024 || inputs.len() >= 256 {
-            bail!("diagram inputs exceed 64 MiB or 256 files");
-        }
-        inputs.push(Input { relative, bytes });
+        snapshot.reserve(bytes.len(), "diagram inputs exceed 64 MiB or 256 files")?;
+        snapshot.inputs.push(Input { relative, bytes });
     }
-    inputs.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(inputs)
+    Ok(snapshot.finish())
+}
+
+fn declared_input_path(root: &Path, file: &Path) -> Result<PathBuf, Error> {
+    let relative = file.strip_prefix(root)?;
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        || !file.canonicalize()?.starts_with(root.canonicalize()?)
+    {
+        bail!("diagram input escapes its declared root");
+    }
+    Ok(relative.to_path_buf())
+}
+
+fn check_reserved_name(relative: &Path) -> Result<(), Error> {
+    if relative.components().next().is_some_and(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .starts_with("berlin-artwork")
+    }) {
+        bail!("berlin-artwork is reserved for compiler scratch files");
+    }
+    Ok(())
 }
 
 /// A declared input directory is a conservative dependency closure, not a guess
 /// at TeX's macro-expanded filenames. Changes to any file invalidate the result.
 pub(crate) fn snapshot(root: Option<&Path>) -> Result<Vec<Input>, Error> {
-    let mut inputs = Vec::new();
+    let mut snapshot = InputSnapshot::default();
     if let Some(root) = root {
-        collect(root, root, &mut inputs, &mut 0, 0)?;
+        snapshot.capture_directory(root, root, 0)?;
     }
-    inputs.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(inputs)
+    Ok(snapshot.finish())
 }
-fn collect(
-    root: &Path,
-    directory: &Path,
-    inputs: &mut Vec<Input>,
-    total: &mut usize,
-    depth: usize,
-) -> Result<(), Error> {
-    if depth > 32 {
-        bail!("graphics input directory exceeds 32 levels");
-    }
-    if fs::symlink_metadata(directory)?.file_type().is_symlink() {
-        bail!("graphics inputs cannot be symlinks");
-    }
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        // Build state and editor files are not inputs. No hidden authoring data
-        // is copied implicitly into a compiler workspace.
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
+
+#[derive(Default)]
+struct InputSnapshot {
+    inputs: Vec<Input>,
+    bytes: usize,
+}
+
+impl InputSnapshot {
+    fn capture_directory(
+        &mut self,
+        root: &Path,
+        directory: &Path,
+        depth: usize,
+    ) -> Result<(), Error> {
+        if depth > 32 {
+            bail!("graphics input directory exceeds 32 levels");
         }
+        if fs::symlink_metadata(directory)?.file_type().is_symlink() {
+            bail!("graphics inputs cannot be symlinks");
+        }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            // Build state and editor files are not inputs.
+            if !entry.file_name().to_string_lossy().starts_with('.') {
+                self.capture_entry(root, &entry, depth)?;
+            }
+        }
+        Ok(())
+    }
+    fn capture_entry(
+        &mut self,
+        root: &Path,
+        entry: &fs::DirEntry,
+        depth: usize,
+    ) -> Result<(), Error> {
         let metadata = entry.file_type()?;
+        let path = entry.path();
         if metadata.is_symlink() {
-            bail!("graphics input is a symlink: {}", entry.path().display());
+            bail!("graphics input is a symlink: {}", path.display());
         }
         if metadata.is_dir() {
-            collect(root, &entry.path(), inputs, total, depth + 1)?;
-        } else if metadata.is_file() {
-            let bytes = read_bounded(&entry.path(), 32 * 1024 * 1024)?;
-            *total += bytes.len();
-            if *total > 64 * 1024 * 1024 || inputs.len() >= 256 {
-                bail!("graphics inputs exceed 64 MiB or 256 files");
-            }
-            let relative = entry.path().strip_prefix(root)?.to_path_buf();
-            if relative.components().next().is_some_and(|c| {
-                c.as_os_str()
-                    .to_string_lossy()
-                    .starts_with("berlin-artwork")
-            }) {
-                bail!("berlin-artwork is reserved for compiler scratch files");
-            }
-            inputs.push(Input { relative, bytes });
-        } else {
+            return self.capture_directory(root, &path, depth + 1);
+        }
+        if !metadata.is_file() {
             bail!("graphics input is not a regular file");
         }
+        self.capture_file(root, &path)
     }
-    Ok(())
+    fn capture_file(&mut self, root: &Path, path: &Path) -> Result<(), Error> {
+        let bytes = read_bounded(path, 32 * 1024 * 1024)?;
+        self.reserve(bytes.len(), "graphics inputs exceed 64 MiB or 256 files")?;
+        let relative = path.strip_prefix(root)?.to_path_buf();
+        check_reserved_name(&relative)?;
+        self.inputs.push(Input { relative, bytes });
+        Ok(())
+    }
+    fn reserve(&mut self, bytes: usize, diagnostic: &'static str) -> Result<(), Error> {
+        self.bytes += bytes;
+        if self.bytes > 64 * 1024 * 1024 || self.inputs.len() >= 256 {
+            bail!(diagnostic);
+        }
+        Ok(())
+    }
+    fn finish(mut self) -> Vec<Input> {
+        self.inputs.sort_by(|a, b| a.relative.cmp(&b.relative));
+        self.inputs
+    }
 }
 
 pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
@@ -156,30 +181,7 @@ pub(crate) fn render(
     if source.len() > 1024 * 1024 {
         bail!("graphics source exceeds 1 MiB");
     }
-    let tools = if no_cache {
-        None
-    } else {
-        match super::paper::toolchain::graphics_fingerprint(engine.program()) {
-            Ok(value) => value,
-            Err(error) if error.is::<crate::util::process::Interrupted>() => return Err(error),
-            Err(error) => {
-                log::debug!("Graphics cache unavailable: {error:#}");
-                None
-            }
-        }
-    };
-    let input_hashes = inputs
-        .iter()
-        .map(|input| (&input.relative, hash(&input.bytes)))
-        .collect::<Vec<_>>();
-    let key = tools
-        .map(|tools| {
-            CacheKey::new(
-                "latex-graphics/v1",
-                &(hash(source.as_bytes()), input_hashes, engine, tools),
-            )
-        })
-        .transpose()?;
+    let key = graphics_cache_key(source, inputs, engine, no_cache)?;
     let cache = ArtifactCache::new(cache_root);
     if let Some(artifact) = key.as_ref().and_then(|key| cache.load::<()>(key))
         && valid_svg(&artifact.bytes)
@@ -188,12 +190,7 @@ pub(crate) fn render(
         return Ok(artifact.bytes);
     }
     log::info!("Compiling LaTeX graphic ({})", engine.program());
-    let work = tempfile::tempdir()?;
-    for input in inputs {
-        let path = work.path().join(&input.relative);
-        fs::create_dir_all(path.parent().context("input has no parent")?)?;
-        fs::write(path, &input.bytes)?;
-    }
+    let work = prepare_graphics_workspace(inputs)?;
     let svg = render_in(work.path(), "berlin-artwork", source, engine)?;
     if let Some(key) = key
         && super::paper::toolchain::immutable_inputs(work.path()).unwrap_or(false)
@@ -207,6 +204,47 @@ pub(crate) fn render(
         );
     }
     Ok(svg)
+}
+
+fn graphics_cache_key(
+    source: &str,
+    inputs: &[Input],
+    engine: Engine,
+    no_cache: bool,
+) -> Result<Option<CacheKey>, Error> {
+    if no_cache {
+        return Ok(None);
+    }
+    let tools = match super::paper::toolchain::graphics_fingerprint(engine.program()) {
+        Ok(value) => value,
+        Err(error) if error.is::<crate::util::process::Interrupted>() => return Err(error),
+        Err(error) => {
+            log::debug!("Graphics cache unavailable: {error:#}");
+            None
+        }
+    };
+    tools
+        .map(|tools| {
+            let input_hashes = inputs
+                .iter()
+                .map(|input| (&input.relative, hash(&input.bytes)))
+                .collect::<Vec<_>>();
+            CacheKey::new(
+                "latex-graphics/v1",
+                &(hash(source.as_bytes()), input_hashes, engine, tools),
+            )
+        })
+        .transpose()
+}
+
+fn prepare_graphics_workspace(inputs: &[Input]) -> Result<tempfile::TempDir, Error> {
+    let work = tempfile::tempdir()?;
+    for input in inputs {
+        let path = work.path().join(&input.relative);
+        fs::create_dir_all(path.parent().context("input has no parent")?)?;
+        fs::write(path, &input.bytes)?;
+    }
+    Ok(work)
 }
 
 /// Caller-supplied workspaces and stems are internal, never chosen by TeX output.

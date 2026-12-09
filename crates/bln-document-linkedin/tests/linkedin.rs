@@ -123,6 +123,76 @@ fn projects_semantics_to_reviewable_linkedin_text() {
 }
 
 #[test]
+fn legacy_draft_keeps_listing_captions_and_flattens_html() {
+    let mut document = document("listing", false);
+    document.metadata.title = None;
+    document.blocks = vec![
+        Block::Code(berlin_document::CodeBlock {
+            language: None,
+            value: "let x = 1;\n".into(),
+            references: Default::default(),
+            caption: Some(vec![Inline::Text {
+                value: "Example".into(),
+            }]),
+            highlights: vec![],
+        }),
+        Block::Html {
+            value: "<b>Text</b> &amp; tags".into(),
+        },
+    ];
+    let draft = Renderer::default().render(&document);
+    assert_eq!(draft.text, "Example\n\n    let x = 1;\n\nText &amp; tags");
+}
+
+#[test]
+fn legacy_draft_preserves_note_boundaries_and_flattens_layout() {
+    let mut document = document("notes", false);
+    document.metadata.title = None;
+    let text = |value: &str| Inline::Text {
+        value: value.into(),
+    };
+    let paragraph = |value: &str| Block::Paragraph {
+        content: vec![text(value)],
+    };
+    document.blocks = vec![
+        Block::BlockQuote {
+            blocks: vec![paragraph("Source statement")],
+        },
+        Block::Component {
+            id: ComponentId("context".into()),
+            name: "aside".into(),
+            properties: Default::default(),
+            blocks: vec![Block::Paragraph {
+                content: vec![
+                    text("Use"),
+                    Inline::SoftBreak,
+                    Inline::Code {
+                        value: "count".into(),
+                    },
+                    Inline::LineBreak,
+                    Inline::Html {
+                        value: "<b>Note</b>".into(),
+                    },
+                    Inline::FootnoteReference {
+                        name: "method".into(),
+                    },
+                ],
+            }],
+        },
+        Block::FootnoteDefinition {
+            name: "method".into(),
+            blocks: vec![paragraph("Sample only")],
+        },
+        Block::ThematicBreak,
+    ];
+    let draft = Renderer::default().render(&document);
+    assert_eq!(
+        draft.text,
+        "> Source statement\n\nUse count\nNote[method]\n\n[method] Sample only\n\n—"
+    );
+}
+
+#[test]
 fn collection_projection_excludes_unpublished_drafts() {
     let documents =
         DocumentCollection::new(vec![document("public", false), document("draft", true)]);

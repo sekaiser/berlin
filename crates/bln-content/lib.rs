@@ -341,9 +341,14 @@ mod tests {
             document("same", "2026-01-01", &[], false),
         ]);
 
+        let error = documents.validate().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "document collection contains duplicate ID 'same'"
+        );
         assert!(matches!(
-            documents.validate(),
-            Err(CollectionError::DuplicateDocument(ContentId(id))) if id == "same"
+            error,
+            CollectionError::DuplicateDocument(ContentId(id)) if id == "same"
         ));
     }
 
@@ -353,9 +358,14 @@ mod tests {
         document.id = ContentId(document.provenance.source.clone());
         let documents = DocumentCollection::new(vec![document]);
 
+        let error = documents.validate().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "document 'file:///article.md' has no stable content ID"
+        );
         assert!(matches!(
-            documents.validate(),
-            Err(CollectionError::MissingDocumentId { source })
+            error,
+            CollectionError::MissingDocumentId { source }
                 if source == "file:///article.md"
         ));
     }

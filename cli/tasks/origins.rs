@@ -150,34 +150,54 @@ fn load(
         return Ok(None);
     };
     let path = cache_path(root, &markdown, &document.provenance.source_hash)?;
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(stored) = read_origin(&path, document)? else {
+        return Ok(None);
     };
-    let stored: StoredOrigin = serde_json::from_slice(&bytes)?;
-    if stored.schema_version != 1
-        || stored.document != document.id.0
-        || stored.markdown_hash != document.provenance.source_hash
-        || !confined(&stored.source)
-    {
-        bail!("Source map does not match this document or contains an unsafe path");
-    }
-    let source = match crate::util::fs::resolve_source(project, &stored.source) {
-        Ok(path) => path,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
+    let Some(source) = map_source(project, &stored.source)? else {
+        return Ok(None);
     };
     let stale = digest(&fs::read(&source)?) != stored.source_hash;
     let uri = url::Url::from_file_path(&source)
         .map_err(|_| anyhow::anyhow!("Invalid Org source path"))?;
     Ok(Some((stored, uri.to_string(), stale)))
+}
+
+fn read_origin(path: &Path, document: &Document) -> Result<Option<StoredOrigin>, Error> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let stored: StoredOrigin = serde_json::from_slice(&bytes)?;
+    stored.validate(document)?;
+    Ok(Some(stored))
+}
+
+impl StoredOrigin {
+    fn validate(&self, document: &Document) -> Result<(), Error> {
+        if self.schema_version != 1
+            || self.document != document.id.0
+            || self.markdown_hash != document.provenance.source_hash
+            || !confined(&self.source)
+        {
+            bail!("Source map does not match this document or contains an unsafe path");
+        }
+        Ok(())
+    }
+}
+
+fn map_source(project: &Project, source: &Path) -> Result<Option<PathBuf>, Error> {
+    match crate::util::fs::resolve_source(project, source) {
+        Ok(path) => Ok(Some(path)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn confined(path: &Path) -> bool {

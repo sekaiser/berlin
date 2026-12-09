@@ -1,3 +1,7 @@
+#[path = "support/preview_server.rs"]
+mod preview_server;
+use preview_server::Server;
+
 use berlin_document::{ContentId, Metadata, Provenance, SourceFormat};
 use std::{
     fs,
@@ -749,13 +753,6 @@ fn watch_rebuilds_saved_sources_and_bibliographies_without_feedback_loops() {
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let root = latex_fixture();
     // Deliberately watch the project root: receipts, staging and publication
     // must not recursively trigger another build.
@@ -783,7 +780,7 @@ fn watch_rebuilds_saved_sources_and_bibliographies_without_feedback_loops() {
     let log_directory = tempfile::tempdir().unwrap();
     let log_path = log_directory.path().join("server.log");
     let log = fs::File::create(&log_path).unwrap();
-    let _server = Server(
+    let server = Server(
         Command::new(env!("CARGO_BIN_EXE_bln"))
             .current_dir(root.path())
             .env("BERLIN_DIR", root.path())
@@ -859,4 +856,5 @@ fn watch_rebuilds_saved_sources_and_bibliographies_without_feedback_loops() {
     .unwrap();
     wait_for("A saved bibliography edit.");
     settled();
+    server.stop();
 }

@@ -12,6 +12,7 @@ pub use pipeline::Composer;
 pub use pipeline::FunctionRef;
 pub use pipeline::NodeId;
 pub use pipeline::Operation;
+pub use pipeline::OperationDescription;
 pub use pipeline::OperationSignature;
 pub use pipeline::PipelineLoader;
 pub use pipeline::PipelineNode;

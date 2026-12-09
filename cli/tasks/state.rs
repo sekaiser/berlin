@@ -2,7 +2,7 @@
 use super::{announcement, output::ProjectLock, publication, release};
 use crate::project::Project;
 use anyhow::{Context, Error, bail};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -21,6 +21,57 @@ mod reviews;
 const VERSION: i64 = 9;
 const APPLICATION: i64 = 0x424c4e31;
 const LIMIT: usize = 128 * 1024;
+const INITIAL_TABLES: &[&str] = &["approvals", "reports", "publications", "publication_events"];
+
+struct SchemaStage {
+    version: i64,
+    tables: &'static [&'static str],
+    install: fn(&Transaction<'_>) -> Result<(), Error>,
+    validate: fn(&Store) -> Result<(), Error>,
+}
+
+const SCHEMA_STAGES: &[SchemaStage] = &[
+    SchemaStage {
+        version: 2,
+        tables: builds::TABLES,
+        install: builds::schema,
+        validate: Store::validate_builds,
+    },
+    SchemaStage {
+        version: 3,
+        tables: &["sealed_releases", "release_documents"],
+        install: documents::schema,
+        validate: Store::validate_documents,
+    },
+    SchemaStage {
+        version: 4,
+        tables: &[
+            "metric_definitions",
+            "metric_publications",
+            "metric_observations",
+        ],
+        install: metrics::schema,
+        validate: Store::validate_metrics,
+    },
+    SchemaStage {
+        version: 5,
+        tables: &["release_attempts"],
+        install: attempts::schema,
+        validate: Store::validate_attempts,
+    },
+    SchemaStage {
+        version: 6,
+        tables: &["article_reviews", "article_review_events"],
+        install: reviews::schema,
+        validate: Store::validate_reviews,
+    },
+    SchemaStage {
+        version: 7,
+        tables: &["delivery_events"],
+        install: deliveries::schema,
+        validate: Store::validate_deliveries,
+    },
+];
 
 pub(crate) fn path(root: &Path) -> PathBuf {
     root.join(".berlin/state.sqlite")
@@ -36,16 +87,44 @@ pub(crate) fn active(root: &Path) -> Result<bool, Error> {
             release::ensure_file(&path(root))?;
             Ok(true)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if directory.join("state-storage.json").try_exists()? {
-                bail!(
-                    "SQLite state is missing; restore a backup rather than falling back to archived JSON"
-                );
-            }
-            Ok(false)
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => verify_legacy_backend(&directory),
         Err(e) => Err(e.into()),
     }
+}
+
+fn verify_legacy_backend(directory: &Path) -> Result<bool, Error> {
+    if directory.join("state-storage.json").try_exists()? {
+        bail!(
+            "SQLite state is missing; restore a backup rather than falling back to archived JSON"
+        );
+    }
+    Ok(false)
+}
+
+fn sidecars(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    ["-wal", "-shm", "-journal"]
+        .into_iter()
+        .map(|suffix| PathBuf::from(format!("{}{suffix}", path.display())))
+}
+
+fn check_sidecars(path: &Path) -> Result<(), Error> {
+    for sidecar in sidecars(path) {
+        if fs::symlink_metadata(&sidecar).is_ok() {
+            release::ensure_file(&sidecar)?;
+        }
+    }
+    Ok(())
+}
+
+fn initialize_schema(connection: &mut Connection) -> Result<(), Error> {
+    let tx = connection.transaction()?;
+    tx.execute_batch("CREATE TABLE approvals(id TEXT PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL);
+        CREATE TABLE reports(id TEXT PRIMARY KEY REFERENCES approvals(id), payload TEXT NOT NULL, digest TEXT NOT NULL);
+        CREATE TABLE publications(id TEXT PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL);
+        CREATE TABLE publication_events(sequence INTEGER PRIMARY KEY, id TEXT NOT NULL REFERENCES publications(id), payload TEXT NOT NULL, digest TEXT NOT NULL);
+        PRAGMA application_id=1112297009; PRAGMA user_version=1;")?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) struct Store {
@@ -63,39 +142,25 @@ impl Store {
         Ok(db)
     }
     fn connect(path: &Path, initialize: bool) -> Result<Self, Error> {
-        release::ensure_file(path)?;
-        // macOS temp roots commonly contain /var -> /private/var. SQLite's
-        // NOFOLLOW also rejects ancestor symlinks; resolve the checked file first.
-        let path = path.canonicalize()?;
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
-            if fs::symlink_metadata(&sidecar).is_ok() {
-                release::ensure_file(&sidecar)?;
-            }
-        }
-        let mut connection = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        connection.busy_timeout(Duration::from_secs(3))?;
-        connection.pragma_update(None, "foreign_keys", true)?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
+        let mut connection = open_state_file(path)?;
+        configure_connection(&connection)?;
         if initialize {
-            let tx = connection.transaction()?;
-            tx.execute_batch("CREATE TABLE approvals(id TEXT PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL);
-                CREATE TABLE reports(id TEXT PRIMARY KEY REFERENCES approvals(id), payload TEXT NOT NULL, digest TEXT NOT NULL);
-                CREATE TABLE publications(id TEXT PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL);
-                CREATE TABLE publication_events(sequence INTEGER PRIMARY KEY, id TEXT NOT NULL REFERENCES publications(id), payload TEXT NOT NULL, digest TEXT NOT NULL);
-                PRAGMA application_id=1112297009; PRAGMA user_version=1;")?;
-            tx.commit()?;
+            initialize_schema(&mut connection)?;
         }
-        let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let app: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        let db = Self { connection };
+        db.validate_schema()?;
+        db.connection.pragma_update(None, "journal_mode", "WAL")?;
+        Ok(db)
+    }
+    fn validate_schema(&self) -> Result<i64, Error> {
+        let version = self.version()?;
+        let app: i64 = self
+            .connection
+            .pragma_query_value(None, "application_id", |r| r.get(0))?;
         if !(1..=VERSION).contains(&version) || app != APPLICATION {
             bail!("unsupported Berlin state database schema/application ID");
         }
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-        Ok(Self { connection })
+        Ok(version)
     }
     fn version(&self) -> Result<i64, Error> {
         Ok(self
@@ -104,64 +169,31 @@ impl Store {
     }
     fn upgrade(&mut self, root: &Path) -> Result<(), Error> {
         self.validate()?;
-        if self.version()? == VERSION {
+        let version = self.version()?;
+        if version == VERSION {
             return Ok(());
         }
-        let version = self.version()?;
-        let receipts = if version < 2 {
-            builds::import_legacy(root)?
-        } else {
-            vec![]
-        };
-        let releases = if version < 3 {
-            documents::scan(&Project::new(root.to_owned(), vec![]))?
-        } else {
-            vec![]
-        };
+        let legacy = LegacyInputs::read(root, version)?;
         let tx = self.connection.transaction()?;
-        if version < 2 {
-            builds::schema(&tx)?;
-            for (name, receipt) in receipts {
-                builds::insert(&tx, &receipt, Some(&name))?;
-            }
-        }
-        if version < 3 {
-            documents::schema(&tx)?;
-            Store::import_releases(&tx, &releases)?;
-        }
-        if version < 4 {
-            metrics::schema(&tx)?;
-        }
-        if version < 5 {
-            attempts::schema(&tx)?;
-        }
-        if version < 6 {
-            reviews::schema(&tx)?;
-        }
-        if version < 7 {
-            deliveries::schema(&tx)?;
-        }
+        apply_schema_stages(&tx, version, &legacy)?;
         tx.pragma_update(None, "user_version", VERSION)?;
         tx.commit()?;
         Ok(())
     }
     pub(crate) fn history(&self) -> Result<Vec<announcement::HistoryEntry>, Error> {
         let tx = self.connection.unchecked_transaction()?;
-        let history =
-            announcement::store::validate(self.records("approvals")?, self.records("reports")?)?;
+        let history = self.validated_history()?;
         tx.commit()?;
         Ok(history)
+    }
+    fn validated_history(&self) -> Result<Vec<announcement::HistoryEntry>, Error> {
+        announcement::store::validate(self.records("approvals")?, self.records("reports")?)
     }
     pub(crate) fn records<T: DeserializeOwned>(
         &self,
         table: &str,
     ) -> Result<BTreeMap<String, T>, Error> {
-        let sql = match table {
-            "approvals" => "SELECT id,payload,digest FROM approvals ORDER BY id",
-            "reports" => "SELECT id,payload,digest FROM reports ORDER BY id",
-            "publications" => "SELECT id,payload,digest FROM publications ORDER BY id",
-            _ => bail!("invalid lifecycle record type"),
-        };
+        let sql = record_query(table)?;
         let mut statement = self.connection.prepare(sql)?;
         let rows = statement.query_map([], |r| {
             Ok((
@@ -173,9 +205,8 @@ impl Store {
         let mut records = BTreeMap::new();
         for row in rows {
             let (id, payload, digest) = row?;
-            release::validate_id(&id)?;
-            verify_bounded(&payload, &digest, record_limit(table))?;
-            records.insert(id, serde_json::from_str(&payload)?);
+            let record = decode_record(&id, &payload, &digest, record_limit(table))?;
+            records.insert(id, record);
         }
         Ok(records)
     }
@@ -232,15 +263,24 @@ impl Store {
     }
     fn validate(&self) -> Result<(), Error> {
         let tx = self.connection.unchecked_transaction()?;
-        let version: i64 = self
-            .connection
-            .pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let app: i64 = self
-            .connection
-            .pragma_query_value(None, "application_id", |r| r.get(0))?;
-        if !(1..=VERSION).contains(&version) || app != APPLICATION {
-            bail!("unsupported Berlin state database schema/application ID");
+        let version = self.validate_schema()?;
+        self.validate_integrity()?;
+        self.validated_history()?;
+        self.validate_publications()?;
+        self.validate_stages(version)?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn validate_stages(&self, version: i64) -> Result<(), Error> {
+        for stage in SCHEMA_STAGES
+            .iter()
+            .filter(|stage| version >= stage.version)
+        {
+            (stage.validate)(self)?;
         }
+        Ok(())
+    }
+    fn validate_integrity(&self) -> Result<(), Error> {
         let check: String = self
             .connection
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -254,42 +294,118 @@ impl Store {
         {
             bail!("SQLite foreign key check failed");
         }
-        announcement::store::validate(self.records("approvals")?, self.records("reports")?)?;
+        Ok(())
+    }
+    fn validate_publications(&self) -> Result<(), Error> {
         for (id, value) in self.records::<publication::Publication>("publications")? {
             publication::decode(&serde_json::to_vec(&value)?, &id)?;
         }
+        self.validate_publication_events()
+    }
+    fn validate_publication_events(&self) -> Result<(), Error> {
         let mut query = self
             .connection
             .prepare("SELECT id,payload,digest FROM publication_events ORDER BY sequence")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let payload: String = row.get(1)?;
-            let digest: String = row.get(2)?;
-            verify(&payload, &digest)?;
-            publication::decode(payload.as_bytes(), &id)?;
+            verify_publication_event(row)?;
         }
-        if version >= 2 {
-            self.validate_builds()?;
-        }
-        if version >= 3 {
-            self.validate_documents()?;
-        }
-        if version >= 4 {
-            self.validate_metrics()?;
-        }
-        if version >= 5 {
-            self.validate_attempts()?;
-        }
-        if version >= 6 {
-            self.validate_reviews()?;
-        }
-        if version >= 7 {
-            self.validate_deliveries()?;
-        }
-        tx.commit()?;
         Ok(())
     }
+}
+
+fn open_state_file(path: &Path) -> Result<Connection, Error> {
+    release::ensure_file(path)?;
+    // macOS temp roots commonly contain /var -> /private/var. SQLite's
+    // NOFOLLOW also rejects ancestor symlinks; resolve the checked file first.
+    let path = path.canonicalize()?;
+    check_sidecars(&path)?;
+    Ok(Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?)
+}
+
+fn configure_connection(connection: &Connection) -> Result<(), Error> {
+    connection.busy_timeout(Duration::from_secs(3))?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    Ok(())
+}
+
+fn apply_schema_stages(
+    tx: &Transaction<'_>,
+    version: i64,
+    legacy: &LegacyInputs,
+) -> Result<(), Error> {
+    for stage in SCHEMA_STAGES.iter().filter(|stage| version < stage.version) {
+        (stage.install)(tx)?;
+        legacy.import(tx, stage.version)?;
+    }
+    Ok(())
+}
+
+struct LegacyInputs {
+    builds: Vec<(String, super::receipt::BuildReceipt)>,
+    releases: Vec<release::WebsiteRelease>,
+}
+
+impl LegacyInputs {
+    fn read(root: &Path, version: i64) -> Result<Self, Error> {
+        let builds = if version < 2 {
+            builds::import_legacy(root)?
+        } else {
+            vec![]
+        };
+        let releases = if version < 3 {
+            documents::scan(&Project::new(root.to_owned(), vec![]))?
+        } else {
+            vec![]
+        };
+        Ok(Self { builds, releases })
+    }
+
+    fn import(&self, tx: &Transaction<'_>, version: i64) -> Result<(), Error> {
+        match version {
+            2 => {
+                for (name, receipt) in &self.builds {
+                    builds::insert(tx, receipt, Some(name))?;
+                }
+            }
+            3 => Store::import_releases(tx, &self.releases)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn record_query(table: &str) -> Result<&'static str, Error> {
+    Ok(match table {
+        "approvals" => "SELECT id,payload,digest FROM approvals ORDER BY id",
+        "reports" => "SELECT id,payload,digest FROM reports ORDER BY id",
+        "publications" => "SELECT id,payload,digest FROM publications ORDER BY id",
+        _ => bail!("invalid lifecycle record type"),
+    })
+}
+
+fn decode_record<T: DeserializeOwned>(
+    id: &str,
+    payload: &str,
+    digest: &str,
+    limit: usize,
+) -> Result<T, Error> {
+    release::validate_id(id)?;
+    verify_bounded(payload, digest, limit)?;
+    Ok(serde_json::from_str(payload)?)
+}
+
+fn verify_publication_event(row: &rusqlite::Row<'_>) -> Result<(), Error> {
+    let id: String = row.get(0)?;
+    let payload: String = row.get(1)?;
+    let digest: String = row.get(2)?;
+    verify(&payload, &digest)?;
+    publication::decode(payload.as_bytes(), &id)?;
+    Ok(())
 }
 fn encode(value: &impl Serialize) -> Result<String, Error> {
     encode_bounded(value, LIMIT)
@@ -325,138 +441,159 @@ pub(crate) fn migrate(project: &Project) -> Result<(), Error> {
         let mut db = Store::connect(&path(project.root()), false)?;
         db.upgrade(project.root())?;
         db.validate()?;
-        release::atomic_json(
-            &project.root().join(".berlin/state-storage.json"),
-            &"sqlite",
-        )?;
-        return Ok(());
+    } else {
+        migrate_legacy(project)?;
     }
+    activate_sqlite(project.root())
+}
+
+fn activate_sqlite(root: &Path) -> Result<(), Error> {
+    release::atomic_json(&root.join(".berlin/state-storage.json"), &"sqlite")?;
+    Ok(())
+}
+
+fn migrate_legacy(project: &Project) -> Result<(), Error> {
     require_absent_sidecars(project.root())?;
     // Validate all legacy domain records before creating the database.
     let history = announcement::store::load_legacy(project)?;
-    let directory = project.root().join(".berlin/publications");
-    let mut publications = Vec::new();
-    if directory.try_exists()? {
-        release::ensure_directory(&directory)?;
-        for entry in fs::read_dir(directory)? {
-            let path = entry?.path();
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context("invalid publication filename")?;
-            if name.starts_with(".pending-") {
-                continue;
-            }
-            let id = name
-                .strip_suffix(".json")
-                .context("unexpected file in publication state")?;
-            release::validate_id(id)?;
-            let value = publication::read_file(&path, id)?
-                .context("publication disappeared during migration")?;
-            publications.push((id.to_string(), value));
-        }
-    }
+    let publications = read_legacy_publications(&project.root().join(".berlin/publications"))?;
     let parent = project.root().join(".berlin");
     let temp = tempfile::NamedTempFile::new_in(&parent)?;
     let mut db = Store::connect(temp.path(), true)?;
-    {
-        let tx = db.connection.transaction()?;
-        for item in history {
-            let payload = encode_bounded(&item.approval, announcement::MAX_APPROVAL_BYTES)?;
-            tx.execute(
-                "INSERT INTO approvals VALUES (?1,?2,?3)",
-                params![
-                    item.approval.review_id,
-                    payload,
-                    release::digest(payload.as_bytes())
-                ],
-            )?;
-            if let Some(report) = item.publication {
-                let payload = encode(&report)?;
-                tx.execute(
-                    "INSERT INTO reports VALUES (?1,?2,?3)",
-                    params![
-                        report.review_id,
-                        payload,
-                        release::digest(payload.as_bytes())
-                    ],
-                )?;
-            }
-        }
-        for (id, value) in publications {
-            let payload = encode(&value)?;
-            let digest = release::digest(payload.as_bytes());
-            tx.execute(
-                "INSERT INTO publications VALUES (?1,?2,?3)",
-                params![id, payload, digest],
-            )?;
-            tx.execute(
-                "INSERT INTO publication_events(id,payload,digest) VALUES (?1,?2,?3)",
-                params![id, payload, digest],
-            )?;
-        }
-        tx.commit()?;
-    }
+    import_legacy_state(&mut db, history, publications)?;
     db.upgrade(project.root())?;
     db.validate()?;
     // Close/checkpoint WAL before the no-clobber authority switch.
-    db.connection
-        .pragma_update(None, "journal_mode", "DELETE")?;
-    drop(db);
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(path(project.root()))
-        .map_err(|e| e.error)?;
-    File::open(&parent)?.sync_all()?;
-    release::atomic_json(&parent.join("state-storage.json"), &"sqlite")?;
+    close_with_rollback_journal(db)?;
+    persist_database(temp, &path(project.root()), &parent)
+}
+
+fn read_legacy_publications(
+    directory: &Path,
+) -> Result<Vec<(String, publication::Publication)>, Error> {
+    if !directory.try_exists()? {
+        return Ok(vec![]);
+    }
+    release::ensure_directory(directory)?;
+    let mut publications = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        if let Some(publication) = read_legacy_publication(&entry?.path())? {
+            publications.push(publication);
+        }
+    }
+    Ok(publications)
+}
+
+fn read_legacy_publication(
+    path: &Path,
+) -> Result<Option<(String, publication::Publication)>, Error> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid publication filename")?;
+    if name.starts_with(".pending-") {
+        return Ok(None);
+    }
+    let id = name
+        .strip_suffix(".json")
+        .context("unexpected file in publication state")?;
+    release::validate_id(id)?;
+    let value =
+        publication::read_file(path, id)?.context("publication disappeared during migration")?;
+    Ok(Some((id.to_string(), value)))
+}
+
+fn import_legacy_state(
+    db: &mut Store,
+    history: Vec<announcement::HistoryEntry>,
+    publications: Vec<(String, publication::Publication)>,
+) -> Result<(), Error> {
+    let tx = db.connection.transaction()?;
+    for item in history {
+        import_legacy_announcement(&tx, item)?;
+    }
+    for (id, value) in publications {
+        import_legacy_publication(&tx, &id, &value)?;
+    }
+    tx.commit()?;
     Ok(())
 }
+
+fn import_legacy_announcement(
+    tx: &Transaction<'_>,
+    item: announcement::HistoryEntry,
+) -> Result<(), Error> {
+    let payload = encode_bounded(&item.approval, announcement::MAX_APPROVAL_BYTES)?;
+    tx.execute(
+        "INSERT INTO approvals VALUES (?1,?2,?3)",
+        params![
+            item.approval.review_id,
+            payload,
+            release::digest(payload.as_bytes())
+        ],
+    )?;
+    if let Some(report) = item.publication {
+        let payload = encode(&report)?;
+        tx.execute(
+            "INSERT INTO reports VALUES (?1,?2,?3)",
+            params![
+                report.review_id,
+                payload,
+                release::digest(payload.as_bytes())
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn import_legacy_publication(
+    tx: &Transaction<'_>,
+    id: &str,
+    value: &publication::Publication,
+) -> Result<(), Error> {
+    let payload = encode(value)?;
+    let digest = release::digest(payload.as_bytes());
+    tx.execute(
+        "INSERT INTO publications VALUES (?1,?2,?3)",
+        params![id, payload, digest],
+    )?;
+    tx.execute(
+        "INSERT INTO publication_events(id,payload,digest) VALUES (?1,?2,?3)",
+        params![id, payload, digest],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn status(project: &Project) -> Result<serde_json::Value, Error> {
     if !active(project.root())? {
         return Ok(serde_json::json!({"backend":"legacy_json","schema_version":null}));
     }
     let db = Store::connect(&path(project.root()), false)?;
     db.validate()?;
-    let mut counts = serde_json::Map::new();
     let version = db.version()?;
-    let mut tables = vec!["approvals", "reports", "publications", "publication_events"];
-    if version >= 2 {
-        tables.extend([
-            "build_runs",
-            "build_inputs",
-            "build_outputs",
-            "build_diagnostics",
-            "build_catalogs",
-            "catalog_resources",
-        ]);
-    }
-    if version >= 3 {
-        tables.extend(["sealed_releases", "release_documents"]);
-    }
-    if version >= 4 {
-        tables.extend([
-            "metric_definitions",
-            "metric_publications",
-            "metric_observations",
-        ]);
-    }
-    if version >= 5 {
-        tables.push("release_attempts");
-    }
-    if version >= 6 {
-        tables.extend(["article_reviews", "article_review_events"]);
-    }
-    if version >= 7 {
-        tables.push("delivery_events");
-    }
-    for table in tables {
-        let count: i64 =
-            db.connection
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
-        counts.insert(table.into(), count.into());
-    }
+    let counts = table_counts(&db.connection, version)?;
     Ok(
         serde_json::json!({"backend":"sqlite","schema_version":version,"migration_required":version < VERSION,"integrity":"ok","counts":counts}),
     )
+}
+
+fn table_counts(
+    connection: &Connection,
+    version: i64,
+) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
+    let tables = INITIAL_TABLES.iter().copied().chain(
+        SCHEMA_STAGES
+            .iter()
+            .filter(|stage| version >= stage.version)
+            .flat_map(|stage| stage.tables.iter().copied()),
+    );
+    let mut counts = serde_json::Map::new();
+    for table in tables {
+        let count: i64 =
+            connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+        counts.insert(table.into(), count.into());
+    }
+    Ok(counts)
 }
 pub(crate) fn backup(project: &Project, destination: &Path) -> Result<(), Error> {
     if !active(project.root())? {
@@ -470,28 +607,42 @@ fn snapshot(db: &Store, destination: &Path) -> Result<(), Error> {
     let parent = destination.parent().context("backup has no parent")?;
     release::ensure_directory(parent)?;
     let temp = tempfile::NamedTempFile::new_in(parent)?;
-    let mut target = Connection::open(temp.path())?;
+    copy_database(db, temp.path())?;
+    let verify = Store::connect(temp.path(), false)?;
+    verify.validate()?;
+    // A closed backup must be self contained, including its last committed WAL.
+    close_with_rollback_journal(verify)?;
+    persist_database(temp, destination, parent)
+}
+
+fn copy_database(db: &Store, path: &Path) -> Result<(), Error> {
+    let mut target = Connection::open(path)?;
     rusqlite::backup::Backup::new(&db.connection, &mut target)?.run_to_completion(
         128,
         Duration::from_millis(10),
         None,
     )?;
-    drop(target);
-    Store::connect(temp.path(), false)?.validate()?;
-    // A closed backup must be self contained, including its last committed WAL.
-    let verify = Store::connect(temp.path(), false)?;
-    verify
-        .connection
+    Ok(())
+}
+
+fn close_with_rollback_journal(db: Store) -> Result<(), Error> {
+    db.connection
         .pragma_update(None, "journal_mode", "DELETE")?;
-    drop(verify);
+    Ok(())
+}
+
+fn persist_database(
+    temp: tempfile::NamedTempFile,
+    destination: &Path,
+    parent: &Path,
+) -> Result<(), Error> {
     temp.as_file().sync_all()?;
     temp.persist_noclobber(destination).map_err(|e| e.error)?;
     File::open(parent)?.sync_all()?;
     Ok(())
 }
 fn require_absent_sidecars(root: &Path) -> Result<(), Error> {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", path(root).display()));
+    for sidecar in sidecars(&path(root)) {
         match fs::symlink_metadata(sidecar) {
             Ok(_) => bail!(
                 "state activation requires absent database sidecars; preserve and inspect existing recovery files"
@@ -509,6 +660,13 @@ pub(crate) fn restore(project: &Project, source: &Path) -> Result<(), Error> {
         bail!("restore requires an absent state.sqlite; existing state is never overwritten");
     }
     require_absent_sidecars(project.root())?;
+    let db = open_backup(source)?;
+    db.validate()?;
+    snapshot(&db, &path(project.root()))?;
+    activate_sqlite(project.root())
+}
+
+fn open_backup(source: &Path) -> Result<Store, Error> {
     release::ensure_file(source)?;
     let db = Store {
         connection: Connection::open_with_flags(
@@ -516,13 +674,7 @@ pub(crate) fn restore(project: &Project, source: &Path) -> Result<(), Error> {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?,
     };
-    db.validate()?;
-    snapshot(&db, &path(project.root()))?;
-    release::atomic_json(
-        &project.root().join(".berlin/state-storage.json"),
-        &"sqlite",
-    )?;
-    Ok(())
+    Ok(db)
 }
 
 #[cfg(test)]

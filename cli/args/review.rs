@@ -1,16 +1,15 @@
+use crate::tasks::review::Disposition;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Action {
-    Start {
-        article: PathBuf,
-        audience: String,
-        goal: String,
-        thesis: String,
-        prerequisites: String,
-        editorial_brief: Option<PathBuf>,
-    },
+pub(crate) enum Action {
+    Query(Query),
+    Edit(Edit),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Query {
     Show {
         id: i64,
         json: bool,
@@ -20,6 +19,18 @@ pub enum Action {
         limit: usize,
     },
     Packet(i64),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Edit {
+    Start {
+        article: PathBuf,
+        audience: String,
+        goal: String,
+        thesis: String,
+        prerequisites: String,
+        editorial_brief: Option<PathBuf>,
+    },
     Record {
         id: i64,
         file: PathBuf,
@@ -27,7 +38,7 @@ pub enum Action {
     Respond {
         id: i64,
         finding: usize,
-        disposition: String,
+        disposition: Disposition,
         response: String,
         evidence: Option<String>,
     },
@@ -78,7 +89,7 @@ pub(super) fn command() -> Command {
             .arg(id()).arg(Arg::new("file").required(true).value_parser(clap::value_parser!(PathBuf))))
         .subcommand(Command::new("respond").about("Record or revise your response to a numbered finding")
             .arg(id()).arg(Arg::new("finding").required(true).value_parser(clap::value_parser!(u16).range(1..=5)))
-            .arg(required("disposition").value_parser(["addressed", "disputed", "deferred"]))
+            .arg(required("disposition").value_parser(clap::value_parser!(Disposition)))
             .arg(required("response")).arg(Arg::new("evidence").long("evidence")))
         .subcommand(Command::new("advance").about("Reflect on this step and move to the next; retains deferred findings")
             .arg(id()).arg(required("reflection")))
@@ -88,38 +99,38 @@ pub(super) fn parse(a: &ArgMatches) -> Action {
     let text = |key: &str| a.get_one::<String>(key).unwrap().clone();
     let review_id = || *a.get_one::<i64>("id").unwrap();
     match name {
-        "start" => Action::Start {
+        "start" => Action::Edit(Edit::Start {
             article: a.get_one::<PathBuf>("article").unwrap().clone(),
             audience: text("audience"),
             goal: text("goal"),
             thesis: text("thesis"),
             prerequisites: text("prerequisites"),
             editorial_brief: a.get_one::<PathBuf>("editorial-brief").cloned(),
-        },
-        "show" => Action::Show {
+        }),
+        "show" => Action::Query(Query::Show {
             id: review_id(),
             json: a.get_flag("json"),
-        },
-        "list" => Action::List {
+        }),
+        "list" => Action::Query(Query::List {
             document: a.get_one::<String>("document").cloned(),
             limit: *a.get_one::<u16>("limit").unwrap() as usize,
-        },
-        "packet" => Action::Packet(review_id()),
-        "record" => Action::Record {
+        }),
+        "packet" => Action::Query(Query::Packet(review_id())),
+        "record" => Action::Edit(Edit::Record {
             id: review_id(),
             file: a.get_one::<PathBuf>("file").unwrap().clone(),
-        },
-        "respond" => Action::Respond {
+        }),
+        "respond" => Action::Edit(Edit::Respond {
             id: review_id(),
             finding: *a.get_one::<u16>("finding").unwrap() as usize,
-            disposition: text("disposition"),
+            disposition: a.get_one::<Disposition>("disposition").unwrap().clone(),
             response: text("response"),
             evidence: a.get_one::<String>("evidence").cloned(),
-        },
-        "advance" => Action::Advance {
+        }),
+        "advance" => Action::Edit(Edit::Advance {
             id: review_id(),
             reflection: text("reflection"),
-        },
+        }),
         _ => unreachable!(),
     }
 }

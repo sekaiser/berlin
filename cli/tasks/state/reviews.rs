@@ -38,6 +38,18 @@ impl Store {
         Ok(self.connection.last_insert_rowid())
     }
     fn read_review(&self, id: i64) -> Result<View, Error> {
+        let session = self.read_review_session(id)?;
+        let mut view = View::new(id, session)?;
+        self.check_review_event_bounds(id)?;
+        let mut query = self.connection.prepare("SELECT ordinal,payload,digest FROM article_review_events WHERE review_id=?1 ORDER BY ordinal")?;
+        let mut rows = query.query([id])?;
+        while let Some(row) = rows.next()? {
+            apply_review_event(&mut view, row)?;
+        }
+        Ok(view)
+    }
+
+    fn read_review_session(&self, id: i64) -> Result<Session, Error> {
         // Refuse oversized rows before transferring payloads into Rust.
         let size: i64 = self
             .connection
@@ -60,24 +72,15 @@ impl Store {
         if document != session.snapshot.document_id || sha != session.snapshot.sha256 {
             bail!("article review identity projection mismatch");
         }
-        let mut view = View::new(id, session)?;
+        Ok(session)
+    }
+    fn check_review_event_bounds(&self, id: i64) -> Result<(), Error> {
         let (count, max_size): (i64, i64) = self.connection.query_row(
             "SELECT count(*),coalesce(max(length(CAST(payload AS BLOB))),0) FROM article_review_events WHERE review_id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?)))?;
         if count > review::EVENT_LIMIT as i64 || max_size > review::RECORD_LIMIT as i64 {
             bail!("article review event size/count limit exceeded");
         }
-        let mut query = self.connection.prepare("SELECT ordinal,payload,digest FROM article_review_events WHERE review_id=?1 ORDER BY ordinal")?;
-        let mut rows = query.query([id])?;
-        while let Some(row) = rows.next()? {
-            let ordinal: i64 = row.get(0)?;
-            if ordinal != view.event_count as i64 {
-                bail!("article review event sequence mismatch");
-            }
-            let payload: String = row.get(1)?;
-            let digest: String = row.get(2)?;
-            view.apply(checked(&payload, &digest, review::RECORD_LIMIT)?)?;
-        }
-        Ok(view)
+        Ok(())
     }
     pub(crate) fn review(&self, id: i64) -> Result<View, Error> {
         let tx = self.connection.unchecked_transaction()?;
@@ -113,6 +116,17 @@ impl Store {
             [document],
             |r| r.get(0),
         )?;
+        let reviews = self.review_summaries(document, limit)?;
+        tx.commit()?;
+        Ok(
+            serde_json::json!({"reviews":reviews,"total":total,"limit":limit,"revision_status":"not_checked; use review show"}),
+        )
+    }
+    fn review_summaries(
+        &self,
+        document: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, Error> {
         let mut query = self.connection.prepare("SELECT id FROM article_reviews WHERE (?1 IS NULL OR document_id=?1) ORDER BY id DESC LIMIT ?2")?;
         let ids = query
             .query_map(params![document, limit as i64], |r| r.get::<_, i64>(0))?
@@ -123,10 +137,7 @@ impl Store {
             reviews.push(serde_json::json!({"id":id,"document_id":view.session.snapshot.document_id,"title":view.session.snapshot.title,"source_sha256":view.session.snapshot.sha256,
                 "step":view.current_step(),"status":if view.current_step().is_none(){"completed"}else{"in_progress"},"outstanding":view.outstanding()}));
         }
-        tx.commit()?;
-        Ok(
-            serde_json::json!({"reviews":reviews,"total":total,"limit":limit,"revision_status":"not_checked; use review show"}),
-        )
+        Ok(reviews)
     }
     pub(super) fn validate_reviews(&self) -> Result<(), Error> {
         let mut query = self
@@ -138,4 +149,15 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn apply_review_event(view: &mut View, row: &rusqlite::Row<'_>) -> Result<(), Error> {
+    let ordinal: i64 = row.get(0)?;
+    if ordinal != view.event_count as i64 {
+        bail!("article review event sequence mismatch");
+    }
+    let payload: String = row.get(1)?;
+    let digest: String = row.get(2)?;
+    view.apply(checked(&payload, &digest, review::RECORD_LIMIT)?)?;
+    Ok(())
 }

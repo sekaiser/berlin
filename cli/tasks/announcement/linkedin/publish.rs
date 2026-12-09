@@ -1,9 +1,10 @@
-use super::super::delivery::Event;
+use super::super::{HistoryEntry, delivery::Event};
 use super::{
     connection,
     http::{self, Curl, Request, Response, Transport},
     *,
 };
+use crate::tasks::state::Store;
 use serde_json::{Value, json};
 
 fn api(
@@ -58,7 +59,7 @@ pub(super) fn payload(snapshot: &Snapshot, image: Option<&str>) -> Result<Value,
     }
     Ok(value)
 }
-fn image_bytes(
+pub(super) fn image_bytes(
     project: &Project,
     source: &Source,
     snapshot: &Snapshot,
@@ -107,31 +108,10 @@ fn prepare_image(
     if response.status != 200 {
         bail!("LinkedIn refused image initialization");
     }
-    let image = response.body["value"]["image"]
-        .as_str()
-        .context("LinkedIn returned no image URN")?
-        .to_owned();
-    super::urn(&image, "urn:li:image:")?;
-    let url = Url::parse(
-        response.body["value"]["uploadUrl"]
-            .as_str()
-            .context("LinkedIn returned no image upload URL")?,
-    )?;
-    if !http::allowed_url(&url)
-        || url.host_str() != Some("www.linkedin.com")
-        || !url.path().starts_with("/dms-uploads/")
-    {
-        bail!("refusing an unexpected LinkedIn image upload destination");
-    }
-    if response.body["value"]["uploadUrlExpiresAt"]
-        .as_u64()
-        .is_some_and(|t| super::super::now().is_ok_and(|now| t / 1000 <= now))
-    {
-        bail!("LinkedIn image upload URL has expired");
-    }
+    let upload = ImageUpload::parse(&response.body["value"])?;
     let response = transport.send(Request {
         method: "PUT",
-        url,
+        url: upload.url,
         bearer: Some(token),
         content_type: "application/octet-stream",
         version: None,
@@ -140,8 +120,41 @@ fn prepare_image(
     if !matches!(response.status, 200 | 201) {
         bail!("LinkedIn did not accept the image upload");
     }
-    Ok(Some(image))
+    Ok(Some(upload.urn))
 }
+struct ImageUpload {
+    urn: String,
+    url: Url,
+}
+
+impl ImageUpload {
+    fn parse(value: &Value) -> Result<Self, Error> {
+        let urn = value["image"]
+            .as_str()
+            .context("LinkedIn returned no image URN")?
+            .to_owned();
+        super::urn(&urn, "urn:li:image:")?;
+        let url = Url::parse(
+            value["uploadUrl"]
+                .as_str()
+                .context("LinkedIn returned no image upload URL")?,
+        )?;
+        if !http::allowed_url(&url)
+            || url.host_str() != Some("www.linkedin.com")
+            || !url.path().starts_with("/dms-uploads/")
+        {
+            bail!("refusing an unexpected LinkedIn image upload destination");
+        }
+        if value["uploadUrlExpiresAt"]
+            .as_u64()
+            .is_some_and(|t| super::super::now().is_ok_and(|now| t / 1000 <= now))
+        {
+            bail!("LinkedIn image upload URL has expired");
+        }
+        Ok(Self { urn, url })
+    }
+}
+
 pub(crate) fn deliver(
     project: &Project,
     source: &Source,
@@ -149,37 +162,102 @@ pub(crate) fn deliver(
     token_env: Option<&str>,
 ) -> Result<Event, Error> {
     let _lock = super::super::store::lock(project)?;
+    let (snapshot, history) = load_approved_snapshot(project, source, confirm)?;
+    if let Some(last) = prepare_delivery(project, &source.account, &snapshot, &history, confirm)? {
+        return Ok(last);
+    }
+    let token = connection::credential(project, &source.account, token_env)?;
+    let image = image_bytes(project, source, &snapshot)?;
+    deliver_with(project, &snapshot, &token, image.as_deref(), &mut Curl)
+}
+
+fn prepare_delivery(
+    project: &Project,
+    account: &str,
+    snapshot: &Snapshot,
+    history: &[HistoryEntry],
+    confirm: &str,
+) -> Result<Option<Event>, Error> {
+    ensure_connection(project, account, snapshot)?;
+    let db = Store::open(project.root())?;
+    if let Some(last) = previous_delivery(
+        &db,
+        confirm,
+        "previous LinkedIn delivery is uncertain; reconcile before retrying",
+    )? {
+        return Ok(Some(last));
+    }
+    guard_related_deliveries(&db, history, snapshot, confirm)?;
+    drop(db);
+    Ok(None)
+}
+
+fn load_approved_snapshot(
+    project: &Project,
+    source: &Source,
+    confirm: &str,
+) -> Result<(Snapshot, Vec<HistoryEntry>), Error> {
     let snapshot = super::super::load_source(project, source)?;
     if snapshot.id()? != confirm || snapshot.channel != Channel::LinkedIn {
         bail!("delivery requires the approved LinkedIn review ID");
     }
     let history = super::super::store::load(project)?;
-    if super::super::require_approval(&history, confirm)?
+    require_snapshot(&history, confirm, &snapshot)?;
+    Ok((snapshot, history))
+}
+
+fn require_snapshot(
+    history: &[HistoryEntry],
+    review: &str,
+    snapshot: &Snapshot,
+) -> Result<(), Error> {
+    if super::super::require_approval(history, review)?
         .approval
         .snapshot
-        != snapshot
+        != *snapshot
     {
         bail!("approved LinkedIn payload differs");
     }
+    Ok(())
+}
+
+fn ensure_connection(project: &Project, account: &str, snapshot: &Snapshot) -> Result<(), Error> {
     let target = snapshot
         .linkedin
         .as_ref()
         .context("LinkedIn is not connected; authorize and review again")?;
-    if connection::target(project, &source.account)?.as_ref() != Some(target) {
+    if connection::target(project, account)?.as_ref() != Some(target) {
         bail!("LinkedIn connection changed; review again");
     }
-    let db = crate::tasks::state::Store::open(project.root())?;
-    if let Some(last) = db.delivery_events(Some(confirm))?.last() {
-        if last.settled() {
-            return Ok(last.clone());
-        }
-        if last.state != "rejected" {
-            bail!("previous LinkedIn delivery is uncertain; reconcile before retrying");
-        }
+    Ok(())
+}
+
+fn previous_delivery(
+    db: &Store,
+    review: &str,
+    uncertain: &'static str,
+) -> Result<Option<Event>, Error> {
+    let Some(last) = db.delivery_events(Some(review))?.pop() else {
+        return Ok(None);
+    };
+    if last.settled() {
+        return Ok(Some(last));
     }
+    if last.state != "rejected" {
+        bail!("{uncertain}");
+    }
+    Ok(None)
+}
+
+fn guard_related_deliveries(
+    db: &Store,
+    history: &[HistoryEntry],
+    snapshot: &Snapshot,
+    confirm: &str,
+) -> Result<(), Error> {
     for entry in history
         .iter()
-        .filter(|e| e.approval.snapshot.same_revision(&snapshot) && e.approval.review_id != confirm)
+        .filter(|e| e.approval.snapshot.same_revision(snapshot) && e.approval.review_id != confirm)
     {
         if entry.publication.is_some()
             || db
@@ -193,11 +271,9 @@ pub(crate) fn deliver(
             );
         }
     }
-    drop(db);
-    let token = connection::credential(project, &source.account, token_env)?;
-    let image = image_bytes(project, source, &snapshot)?;
-    deliver_with(project, &snapshot, &token, image.as_deref(), &mut Curl)
+    Ok(())
 }
+
 pub(super) fn deliver_with(
     project: &Project,
     snapshot: &Snapshot,
@@ -205,45 +281,88 @@ pub(super) fn deliver_with(
     bytes: Option<&[u8]>,
     transport: &mut impl Transport,
 ) -> Result<Event, Error> {
-    snapshot.validate()?;
-    payload(
-        snapshot,
-        snapshot.image.as_ref().map(|_| "urn:li:image:preflight"),
-    )?;
-    let target = snapshot
-        .linkedin
-        .as_ref()
-        .context("missing LinkedIn target")?;
-    let id = snapshot.id()?;
-    let mut db = crate::tasks::state::Store::open(project.root())?;
-    let history = db.history()?;
-    if super::super::require_approval(&history, &id)?
-        .approval
-        .snapshot
-        != *snapshot
-    {
-        bail!("approved LinkedIn payload differs");
+    ApprovedSubmission::load(project, snapshot)?.deliver(token, bytes, transport)
+}
+
+struct ApprovedSubmission<'a> {
+    db: Store,
+    id: String,
+    snapshot: &'a Snapshot,
+    target: &'a Target,
+}
+
+impl<'a> ApprovedSubmission<'a> {
+    fn load(project: &Project, snapshot: &'a Snapshot) -> Result<Self, Error> {
+        snapshot.validate()?;
+        payload(
+            snapshot,
+            snapshot.image.as_ref().map(|_| "urn:li:image:preflight"),
+        )?;
+        let target = snapshot
+            .linkedin
+            .as_ref()
+            .context("missing LinkedIn target")?;
+        let id = snapshot.id()?;
+        let db = Store::open(project.root())?;
+        let history = db.history()?;
+        require_snapshot(&history, &id, snapshot)?;
+        Ok(Self {
+            db,
+            id,
+            snapshot,
+            target,
+        })
     }
-    if let Some(last) = db.delivery_events(Some(&id))?.last() {
-        if last.settled() {
-            return Ok(last.clone());
+
+    fn deliver(
+        mut self,
+        token: &str,
+        bytes: Option<&[u8]>,
+        transport: &mut impl Transport,
+    ) -> Result<Event, Error> {
+        if let Some(last) = previous_delivery(
+            &self.db,
+            &self.id,
+            "previous delivery is uncertain; reconcile before retrying",
+        )? {
+            return Ok(last);
         }
-        if last.state != "rejected" {
-            bail!("previous delivery is uncertain; reconcile before retrying");
+        validate_delivery_input(transport, token, self.target, self.snapshot, bytes)?;
+        let event = started_event(self.id, self.target)?;
+        if let Some(old) = self.db.begin_delivery(&event)? {
+            return Ok(old);
         }
+        submit_post(&mut self.db, event, self.snapshot, token, bytes, transport)
     }
+}
+
+fn validate_delivery_input(
+    transport: &mut impl Transport,
+    token: &str,
+    target: &Target,
+    snapshot: &Snapshot,
+    bytes: Option<&[u8]>,
+) -> Result<(), Error> {
     connection::verify_target(
         transport,
         token,
         target,
         super::organization::Permission::Create,
     )?;
+    check_approved_image(snapshot, bytes)
+}
+
+fn check_approved_image(snapshot: &Snapshot, bytes: Option<&[u8]>) -> Result<(), Error> {
     if snapshot.image.is_some() != bytes.is_some()
         || bytes.is_some_and(|b| release::digest(b) != snapshot.image.as_ref().unwrap().sha256)
     {
         bail!("LinkedIn image bytes differ from the approval");
     }
-    let mut event = Event {
+    Ok(())
+}
+
+fn started_event(id: String, target: &Target) -> Result<Event, Error> {
+    Ok(Event {
         review: id,
         state: "started".into(),
         at_unix_seconds: super::super::now()?,
@@ -254,16 +373,48 @@ pub(super) fn deliver_with(
             image_urn: None,
             post_urn: None,
         }),
-    };
-    if let Some(old) = db.begin_delivery(&event)? {
-        return Ok(old);
-    }
+    })
+}
+
+fn submit_post(
+    db: &mut Store,
+    mut event: Event,
+    snapshot: &Snapshot,
+    token: &str,
+    image_bytes: Option<&[u8]>,
+    transport: &mut impl Transport,
+) -> Result<Event, Error> {
+    let target = snapshot
+        .linkedin
+        .as_ref()
+        .expect("preflight LinkedIn target");
+    let body = prepare_submission(db, &mut event, snapshot, token, image_bytes, transport)?;
+    let response = api(transport, token, target, "POST", "/rest/posts", Some(&body));
+    let outcome = PostOutcome::from_response(response);
+    outcome.apply(&mut event);
+    event.at_unix_seconds = super::super::now()?;
+    db.finish_delivery(&event)?;
+    report_post_result(event)
+}
+
+fn prepare_submission(
+    db: &mut Store,
+    event: &mut Event,
+    snapshot: &Snapshot,
+    token: &str,
+    bytes: Option<&[u8]>,
+    transport: &mut impl Transport,
+) -> Result<Value, Error> {
+    let target = snapshot
+        .linkedin
+        .as_ref()
+        .expect("preflight LinkedIn target");
     let image = match prepare_image(transport, token, target, bytes) {
         Ok(image) => image,
         Err(_) => {
             event.state = "rejected".into();
             event.at_unix_seconds = super::super::now()?;
-            db.finish_delivery(&event)?;
+            db.finish_delivery(event)?;
             bail!("LinkedIn media preparation failed; no post was submitted");
         }
     };
@@ -271,26 +422,58 @@ pub(super) fn deliver_with(
     event.state = "submitting".into();
     event.at_unix_seconds = super::super::now()?;
     event.linkedin.as_mut().unwrap().image_urn = image;
-    db.finish_delivery(&event)?; // Durable boundary before the non-idempotent POST.
-    let response = api(transport, token, target, "POST", "/rest/posts", Some(&body));
-    event.state = "unknown".into();
-    match response {
-        Ok(r) if r.status == 201 => {
-            if let Some(id) = r.headers.get("x-restli-id")
-                && let Ok(url) = super::post_url(id)
-            {
-                event.state = "submitted".into();
-                event.linkedin.as_mut().unwrap().post_urn = Some(id.clone());
-                event.url = Some(url);
+    db.finish_delivery(event)?; // Durable boundary before the non-idempotent POST.
+    Ok(body)
+}
+
+enum PostOutcome {
+    Submitted { post: String, url: Url },
+    Rejected,
+    Unknown,
+}
+
+impl PostOutcome {
+    fn from_response(response: Result<Response, Error>) -> Self {
+        match response {
+            Ok(response) if response.status == 201 => {
+                let post = response.headers.get("x-restli-id");
+                match post.and_then(|id| super::post_url(id).ok().map(|url| (id, url))) {
+                    Some((id, url)) => Self::Submitted {
+                        post: id.clone(),
+                        url,
+                    },
+                    None => Self::Unknown,
+                }
             }
+            Ok(response)
+                if (400..500).contains(&response.status)
+                    && !matches!(response.status, 408 | 409) =>
+            {
+                Self::Rejected
+            }
+            _ => Self::Unknown,
         }
-        Ok(r) if (400..500).contains(&r.status) && !matches!(r.status, 408 | 409) => {
-            event.state = "rejected".into()
-        }
-        _ => {}
     }
-    event.at_unix_seconds = super::super::now()?;
-    db.finish_delivery(&event)?;
+
+    fn apply(self, event: &mut Event) {
+        let state = match self {
+            Self::Submitted { post, url } => {
+                event
+                    .linkedin
+                    .as_mut()
+                    .expect("LinkedIn pending delivery")
+                    .post_urn = Some(post);
+                event.url = Some(url);
+                "submitted"
+            }
+            Self::Rejected => "rejected",
+            Self::Unknown => "unknown",
+        };
+        event.state = state.into();
+    }
+}
+
+fn report_post_result(event: Event) -> Result<Event, Error> {
     match event.state.as_str() {
         "submitted" => Ok(event),
         "rejected" => bail!(
@@ -301,6 +484,7 @@ pub(super) fn deliver_with(
         ),
     }
 }
+
 pub(crate) fn reconcile(
     project: &Project,
     review: &str,
@@ -313,21 +497,35 @@ pub(crate) fn reconcile(
     let snapshot = &super::super::require_approval(&history, review)?
         .approval
         .snapshot;
-    let mut db = crate::tasks::state::Store::open(project.root())?;
-    let mut event = db
-        .delivery_events(Some(review))?
-        .pop()
-        .context("no LinkedIn submission to reconcile")?;
-    if event.linkedin.is_none() {
-        bail!("this is not a LinkedIn delivery");
-    }
-    if event.settled() && event.linkedin.as_ref().unwrap().post_urn.as_deref() == Some(post) {
-        return Ok(event);
-    }
-    if !matches!(event.state.as_str(), "unknown" | "submitting") {
-        bail!("no uncertain LinkedIn submission to reconcile");
-    }
-    let target = snapshot
+    reconcile_approved(project, review, snapshot, post, reported, token_env)
+}
+
+fn reconcile_approved(
+    project: &Project,
+    review: &str,
+    snapshot: &Snapshot,
+    post: &str,
+    reported: bool,
+    token_env: Option<&str>,
+) -> Result<Event, Error> {
+    let mut db = Store::open(project.root())?;
+    let event = match reconciliation(&db, review, post)? {
+        Reconciliation::Recorded(event) => return Ok(event),
+        Reconciliation::Pending(event) => event,
+    };
+    reconcile_pending(project, &mut db, snapshot, event, post, reported, token_env)
+}
+
+fn reconcile_pending(
+    project: &Project,
+    db: &mut Store,
+    snapshot: &Snapshot,
+    event: Event,
+    post: &str,
+    reported: bool,
+    token_env: Option<&str>,
+) -> Result<Event, Error> {
+    snapshot
         .linkedin
         .as_ref()
         .context("missing LinkedIn target")?;
@@ -336,10 +534,40 @@ pub(crate) fn reconcile(
         let token = connection::credential(project, &snapshot.account, token_env)?;
         verify_remote(snapshot, &event, &token, post, &mut Curl)?;
     }
-    event.matches_snapshot(snapshot)?;
-    if event.linkedin.as_ref().unwrap().target != *target {
-        bail!("LinkedIn member mismatch");
+    finish_reconciliation(db, event, snapshot, post, url, reported)
+}
+
+enum Reconciliation {
+    Recorded(Event),
+    Pending(Event),
+}
+
+fn reconciliation(db: &Store, review: &str, post: &str) -> Result<Reconciliation, Error> {
+    let event = db
+        .delivery_events(Some(review))?
+        .pop()
+        .context("no LinkedIn submission to reconcile")?;
+    if event.linkedin.is_none() {
+        bail!("this is not a LinkedIn delivery");
     }
+    if event.settled() && event.linkedin.as_ref().unwrap().post_urn.as_deref() == Some(post) {
+        return Ok(Reconciliation::Recorded(event));
+    }
+    if !matches!(event.state.as_str(), "unknown" | "submitting") {
+        bail!("no uncertain LinkedIn submission to reconcile");
+    }
+    Ok(Reconciliation::Pending(event))
+}
+
+fn finish_reconciliation(
+    db: &mut Store,
+    mut event: Event,
+    snapshot: &Snapshot,
+    post: &str,
+    url: Url,
+    reported: bool,
+) -> Result<Event, Error> {
+    event.matches_snapshot(snapshot)?;
     event.state = if reported { "reported" } else { "reconciled" }.into();
     event.at_unix_seconds = super::super::now()?;
     event.url = Some(url);
@@ -347,6 +575,7 @@ pub(crate) fn reconcile(
     db.finish_delivery(&event)?;
     Ok(event)
 }
+
 pub(super) fn verify_remote(
     snapshot: &Snapshot,
     event: &Event,
@@ -365,11 +594,29 @@ pub(super) fn verify_remote(
         &attempt.target,
         super::organization::Permission::View,
     )?;
+    let response = read_post(transport, token, &attempt.target, post)?;
+    let expected = payload(snapshot, attempt.image_urn.as_deref())?;
+    verify_post_fields(&response.body, &expected, post)?;
+    if snapshot.image.is_some() {
+        verify_post_media(&response.body, &expected)
+    } else if response.body["content"].is_null() {
+        Ok(())
+    } else {
+        bail!("unexpected LinkedIn media");
+    }
+}
+
+fn read_post(
+    transport: &mut impl Transport,
+    token: &str,
+    target: &Target,
+    post: &str,
+) -> Result<Response, Error> {
     let encoded = percent_encoding::utf8_percent_encode(post, percent_encoding::NON_ALPHANUMERIC);
     let response = api(
         transport,
         token,
-        &attempt.target,
+        target,
         "GET",
         &format!("/rest/posts/{encoded}?viewContext=AUTHOR"),
         None,
@@ -379,26 +626,29 @@ pub(super) fn verify_remote(
             "LinkedIn read-back unavailable; members require restricted r_member_social and Pages require r_organization_social. Inspect the post and use --reported only after checking it yourself"
         );
     }
-    let expected = payload(snapshot, attempt.image_urn.as_deref())?;
+    Ok(response)
+}
+
+fn verify_post_fields(body: &Value, expected: &Value, post: &str) -> Result<(), Error> {
     for field in ["author", "commentary", "visibility"] {
-        if response.body[field] != expected[field] {
+        if body[field] != expected[field] {
             bail!("LinkedIn post differs from the approved content/member");
         }
     }
-    if response.body["id"] != post
-        || response.body["lifecycleState"] != "PUBLISHED"
-        || response.body["distribution"]["feedDistribution"] != "MAIN_FEED"
+    if body["id"] != post
+        || body["lifecycleState"] != "PUBLISHED"
+        || body["distribution"]["feedDistribution"] != "MAIN_FEED"
     {
         bail!("LinkedIn post has not reached the approved published state");
     }
-    if snapshot.image.is_some() {
-        for field in ["id", "altText", "title"] {
-            if response.body["content"]["media"][field] != expected["content"]["media"][field] {
-                bail!("LinkedIn post media differs from the approved upload");
-            }
+    Ok(())
+}
+
+fn verify_post_media(body: &Value, expected: &Value) -> Result<(), Error> {
+    for field in ["id", "altText", "title"] {
+        if body["content"]["media"][field] != expected["content"]["media"][field] {
+            bail!("LinkedIn post media differs from the approved upload");
         }
-    } else if !response.body["content"].is_null() {
-        bail!("unexpected LinkedIn media");
     }
     Ok(())
 }

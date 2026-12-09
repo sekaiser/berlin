@@ -127,16 +127,35 @@ fn attach(stack: &mut [Frame], root: &mut Option<Value>, value: Value) -> Result
     Ok(())
 }
 
-// Pull parser events explicitly: reject anchors, aliases, tags and excessive
-// nesting before building a recursive value or expanding any shared YAML node.
+// Pull parser events explicitly to keep expansion and allocation bounded.
 fn yaml_value(
     input: &ResourceInput,
     limits: &ResourceLimits,
     publication: &PublicationLimits,
 ) -> Result<Value> {
-    // Collection tags are not retained in yaml-rust's sequence/mapping events.
-    // Reject them at the token boundary too; aliases must never be expanded.
-    let mut scanner = Scanner::new(input.text.chars());
+    validate_yaml_tokens(&input.text)?;
+    let mut parser = Parser::new(input.text.chars());
+    let mut tree = YamlTree::new(limits, publication);
+    loop {
+        let (event, marker) = parser.next().map_err(|e| {
+            error(format!(
+                "malformed YAML in {}: line {}, column {}",
+                input.logical_name,
+                e.marker().line() + 1,
+                e.marker().col() + 1
+            ))
+        })?;
+        match event {
+            Event::StreamEnd => return tree.finish(),
+            Event::DocumentStart => tree.start_document()?,
+            _ => tree.read(event, marker.line() + 1)?,
+        }
+    }
+}
+
+fn validate_yaml_tokens(text: &str) -> Result<()> {
+    // Collection tags are absent from yaml-rust's sequence and mapping events.
+    let mut scanner = Scanner::new(text.chars());
     for token in scanner.by_ref() {
         if matches!(
             token.1,
@@ -150,100 +169,130 @@ fn yaml_value(
     if scanner.get_error().is_some() {
         return Err(error("malformed resource YAML"));
     }
-    let mut parser = Parser::new(input.text.chars());
-    let mut stack = Vec::<Frame>::new();
-    let mut root = None;
-    let mut documents = 0usize;
-    loop {
-        let (event, marker) = parser.next().map_err(|e| {
-            error(format!(
-                "malformed YAML in {}: line {}, column {}",
-                input.logical_name,
-                e.marker().line() + 1,
-                e.marker().col() + 1
-            ))
-        })?;
-        match event {
-            Event::StreamEnd => break,
-            Event::DocumentStart => {
-                documents += 1;
-                if documents > 1 {
-                    return Err(error("only one YAML document is permitted"));
-                }
-            }
-            Event::Alias(_)
-            | Event::Scalar(_, _, 1.., _)
-            | Event::SequenceStart(1..)
-            | Event::MappingStart(1..) => {
-                return Err(error("YAML anchors and aliases are not supported"));
-            }
-            Event::Scalar(_, _, _, Some(_)) => {
-                return Err(error("explicit YAML tags are not supported"));
-            }
-            Event::SequenceStart(_) | Event::MappingStart(_) => {
-                if stack.len() >= publication.depth {
-                    return Err(limit("resource YAML nesting limit exceeded"));
-                }
-                let field = match stack.last() {
-                    Some(Frame::Object(_, Some(key))) => Some(key.as_str()),
-                    _ => None,
-                };
-                let frame = if matches!(event, Event::MappingStart(_)) {
-                    Frame::Object(Map::new(), None)
-                } else {
-                    Frame::Array(
-                        Vec::new(),
-                        match field {
-                            Some("resources") => limits.catalog_items,
-                            Some("authors") => limits.authors_per_resource,
-                            Some("topics") => limits.topics_per_resource,
-                            _ => limits.query_terms,
-                        },
-                    )
-                };
-                stack.push(frame);
-            }
-            Event::SequenceEnd | Event::MappingEnd => {
-                let frame = stack
-                    .pop()
-                    .ok_or_else(|| error("unbalanced resource YAML"))?;
-                let value = match frame {
-                    Frame::Array(values, _) => Value::Array(values),
-                    Frame::Object(values, None) => Value::Object(values),
-                    Frame::Object(_, Some(_)) => return Err(error("YAML key has no value")),
-                };
-                attach(&mut stack, &mut root, value)?;
-            }
-            Event::Scalar(text, style, _, _) => {
-                if text.len() > publication.string_bytes {
-                    return Err(limit("resource YAML string byte limit exceeded"));
-                }
-                let key = matches!(stack.last(), Some(Frame::Object(_, None)));
-                let value = if style != TScalarStyle::Plain || key {
-                    Value::String(text)
-                } else {
-                    match text.as_str() {
-                        "null" | "Null" | "NULL" | "~" | "" => Value::Null,
-                        "true" | "True" | "TRUE" => Value::Bool(true),
-                        "false" | "False" | "FALSE" => Value::Bool(false),
-                        _ => text
-                            .parse::<i64>()
-                            .map(|v| Value::Number(v.into()))
-                            .unwrap_or(Value::String(text)),
-                    }
-                };
-                attach(&mut stack, &mut root, value).map_err(|mut e| {
-                    e.detail = format!("{} at line {}", e.detail, marker.line() + 1).into();
-                    e
-                })?;
-            }
-            _ => {}
+    Ok(())
+}
+
+struct YamlTree<'a> {
+    limits: &'a ResourceLimits,
+    publication: &'a PublicationLimits,
+    stack: Vec<Frame>,
+    root: Option<Value>,
+    document_started: bool,
+}
+
+impl<'a> YamlTree<'a> {
+    fn new(limits: &'a ResourceLimits, publication: &'a PublicationLimits) -> Self {
+        Self {
+            limits,
+            publication,
+            stack: Vec::new(),
+            root: None,
+            document_started: false,
         }
     }
-    if !stack.is_empty() {
-        return Err(error("unclosed resource YAML"));
+
+    fn start_document(&mut self) -> Result<()> {
+        if self.document_started {
+            return Err(error("only one YAML document is permitted"));
+        }
+        self.document_started = true;
+        Ok(())
     }
-    root.ok_or_else(|| error("resource YAML document is empty"))
+
+    fn read(&mut self, event: Event, line: usize) -> Result<()> {
+        validate_yaml_event(&event)?;
+        match event {
+            Event::MappingStart(_) => self.push(Frame::Object(Map::new(), None)),
+            Event::SequenceStart(_) => self.push(Frame::Array(Vec::new(), self.array_limit())),
+            Event::SequenceEnd | Event::MappingEnd => self.close_collection(),
+            Event::Scalar(text, style, _, _) => self.read_scalar(text, style, line),
+            _ => Ok(()),
+        }
+    }
+
+    fn push(&mut self, frame: Frame) -> Result<()> {
+        if self.stack.len() >= self.publication.depth {
+            return Err(limit("resource YAML nesting limit exceeded"));
+        }
+        self.stack.push(frame);
+        Ok(())
+    }
+
+    fn array_limit(&self) -> usize {
+        let field = match self.stack.last() {
+            Some(Frame::Object(_, Some(key))) => Some(key.as_str()),
+            _ => None,
+        };
+        match field {
+            Some("resources") => self.limits.catalog_items,
+            Some("authors") => self.limits.authors_per_resource,
+            Some("topics") => self.limits.topics_per_resource,
+            _ => self.limits.query_terms,
+        }
+    }
+
+    fn close_collection(&mut self) -> Result<()> {
+        let frame = self
+            .stack
+            .pop()
+            .ok_or_else(|| error("unbalanced resource YAML"))?;
+        let value = match frame {
+            Frame::Array(values, _) => Value::Array(values),
+            Frame::Object(values, None) => Value::Object(values),
+            Frame::Object(_, Some(_)) => return Err(error("YAML key has no value")),
+        };
+        attach(&mut self.stack, &mut self.root, value)
+    }
+
+    fn read_scalar(&mut self, text: String, style: TScalarStyle, line: usize) -> Result<()> {
+        if text.len() > self.publication.string_bytes {
+            return Err(limit("resource YAML string byte limit exceeded"));
+        }
+        let is_key = matches!(self.stack.last(), Some(Frame::Object(_, None)));
+        let value = if is_key || style != TScalarStyle::Plain {
+            Value::String(text)
+        } else {
+            plain_scalar(text)
+        };
+        attach(&mut self.stack, &mut self.root, value).map_err(|mut diagnostic| {
+            diagnostic.detail = format!("{} at line {line}", diagnostic.detail).into();
+            diagnostic
+        })
+    }
+
+    fn finish(self) -> Result<Value> {
+        if !self.stack.is_empty() {
+            return Err(error("unclosed resource YAML"));
+        }
+        self.root
+            .ok_or_else(|| error("resource YAML document is empty"))
+    }
+}
+
+fn validate_yaml_event(event: &Event) -> Result<()> {
+    match event {
+        Event::Alias(_)
+        | Event::Scalar(_, _, 1.., _)
+        | Event::SequenceStart(1..)
+        | Event::MappingStart(1..) => Err(error("YAML anchors and aliases are not supported")),
+        Event::Scalar(_, _, _, Some(_)) => Err(error("explicit YAML tags are not supported")),
+        _ => Ok(()),
+    }
+}
+
+fn plain_scalar(text: String) -> Value {
+    let literal = text.as_str();
+    if ["null", "Null", "NULL", "~", ""].contains(&literal) {
+        Value::Null
+    } else if ["true", "True", "TRUE"].contains(&literal) {
+        Value::Bool(true)
+    } else if ["false", "False", "FALSE"].contains(&literal) {
+        Value::Bool(false)
+    } else {
+        text.parse::<i64>()
+            .map(|number| Value::Number(number.into()))
+            .unwrap_or(Value::String(text))
+    }
 }
 
 fn yaml_records(
@@ -347,15 +396,7 @@ fn csv_records(input: &ResourceInput, limits: &ResourceLimits) -> Result<Vec<Ext
         .headers()
         .map_err(|_| error("invalid resource CSV header"))?
         .clone();
-    let mut seen = BTreeSet::new();
-    for name in &headers {
-        if !(REQUIRED.contains(&name) || OPTIONAL.contains(&name)) || !seen.insert(name) {
-            return Err(error("unknown or duplicate resource CSV header"));
-        }
-    }
-    if REQUIRED.iter().any(|name| !seen.contains(name)) {
-        return Err(error("missing required resource CSV header"));
-    }
+    let columns = csv_columns(&headers, limits)?;
     let mut resources = Vec::new();
     for (index, row) in reader.records().enumerate() {
         if resources.len() >= limits.catalog_items {
@@ -368,53 +409,130 @@ fn csv_records(input: &ResourceInput, limits: &ResourceLimits) -> Result<Vec<Ext
                 input.logical_name
             ))
         })?;
-        let mut object = Map::new();
-        let mut preview = Map::new();
-        for (key, value) in headers.iter().zip(&row) {
-            if key == "schema_version" {
-                if value != "1" {
-                    return Err(Diagnostic::new(
-                        Code::UnknownVersion,
-                        Stage::Resolution,
-                        "unsupported resource CSV schema version",
-                    ));
-                }
-                object.insert(key.into(), Value::Number(1.into()));
-            } else if matches!(key, "authors" | "topics") {
-                let cap = if key == "authors" {
-                    limits.authors_per_resource
-                } else {
-                    limits.topics_per_resource
-                };
-                let values = if value.is_empty() {
-                    Vec::new()
-                } else {
-                    string_array(value, cap)?
-                };
-                object.insert(
-                    key.into(),
-                    serde_json::to_value(values).map_err(|_| error("invalid CSV string array"))?,
-                );
-            } else if let Some(key) = key.strip_prefix("preview_") {
-                if !value.is_empty() {
-                    preview.insert(key.into(), Value::String(value.into()));
-                }
-            } else if REQUIRED.contains(&key) || !value.is_empty() {
-                object.insert(key.into(), Value::String(value.into()));
-            }
-        }
-        if !preview.is_empty() {
-            object.insert("preview".into(), Value::Object(preview));
-        }
-        resources.push(serde_json::from_value(Value::Object(object)).map_err(|_| {
-            error(format!(
-                "resource CSV schema violation in {} record {}",
-                input.logical_name,
-                index + 1
-            ))
-        })?);
+        resources.push(csv_resource(&columns, &row, input, index + 1)?);
     }
     Ok(resources)
+}
+
+enum CsvColumn<'a> {
+    Version,
+    Array { name: &'a str, maximum: usize },
+    Preview(&'a str),
+    Text { name: &'a str, required: bool },
+}
+
+fn csv_columns<'a>(
+    headers: &'a csv::StringRecord,
+    limits: &ResourceLimits,
+) -> Result<Vec<CsvColumn<'a>>> {
+    let mut seen = BTreeSet::new();
+    let mut columns = Vec::new();
+    for name in headers {
+        let required = REQUIRED.contains(&name);
+        if !(required || OPTIONAL.contains(&name)) || !seen.insert(name) {
+            return Err(error("unknown or duplicate resource CSV header"));
+        }
+        columns.push(CsvColumn::new(name, required, limits));
+    }
+    if REQUIRED.iter().any(|name| !seen.contains(name)) {
+        return Err(error("missing required resource CSV header"));
+    }
+    Ok(columns)
+}
+
+impl<'a> CsvColumn<'a> {
+    fn new(name: &'a str, required: bool, limits: &ResourceLimits) -> Self {
+        match name {
+            "schema_version" => Self::Version,
+            "authors" => Self::Array {
+                name,
+                maximum: limits.authors_per_resource,
+            },
+            "topics" => Self::Array {
+                name,
+                maximum: limits.topics_per_resource,
+            },
+            _ => name
+                .strip_prefix("preview_")
+                .map_or(Self::Text { name, required }, Self::Preview),
+        }
+    }
+
+    fn read(&self, value: &str, record: &mut CsvResource) -> Result<()> {
+        match self {
+            Self::Version => {
+                record
+                    .fields
+                    .insert("schema_version".into(), csv_version(value)?);
+            }
+            Self::Array { name, maximum } => {
+                record
+                    .fields
+                    .insert((*name).into(), csv_array(value, *maximum)?);
+            }
+            Self::Preview(name) if !value.is_empty() => {
+                record
+                    .preview
+                    .insert((*name).into(), Value::String(value.into()));
+            }
+            Self::Text { name, required } if *required || !value.is_empty() => {
+                record
+                    .fields
+                    .insert((*name).into(), Value::String(value.into()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn csv_version(value: &str) -> Result<Value> {
+    if value != "1" {
+        return Err(Diagnostic::new(
+            Code::UnknownVersion,
+            Stage::Resolution,
+            "unsupported resource CSV schema version",
+        ));
+    }
+    Ok(Value::Number(1.into()))
+}
+
+fn csv_array(text: &str, maximum: usize) -> Result<Value> {
+    let values = if text.is_empty() {
+        Vec::new()
+    } else {
+        string_array(text, maximum)?
+    };
+    serde_json::to_value(values).map_err(|_| error("invalid CSV string array"))
+}
+
+#[derive(Default)]
+struct CsvResource {
+    fields: Map<String, Value>,
+    preview: Map<String, Value>,
+}
+
+fn csv_resource(
+    columns: &[CsvColumn<'_>],
+    row: &csv::StringRecord,
+    input: &ResourceInput,
+    index: usize,
+) -> Result<ExternalResource> {
+    let mut record = CsvResource::default();
+    for (column, value) in columns.iter().zip(row) {
+        column.read(value, &mut record)?;
+    }
+    if !record.preview.is_empty() {
+        record
+            .fields
+            .insert("preview".into(), Value::Object(record.preview));
+    }
+    serde_json::from_value(Value::Object(record.fields)).map_err(|_| {
+        error(format!(
+            "resource CSV schema violation in {} record {index}",
+            input.logical_name
+        ))
+    })
 }
 
 pub(super) fn parse(
@@ -427,6 +545,18 @@ pub(super) fn parse(
     if inputs.len() > limits.catalog_items {
         return Err(limit("resource source count exceeded"));
     }
+    check_input_bytes(inputs, limits)?;
+    let records = parse_all_records(inputs, limits, publication)?;
+    ExternalResourceCollection::new(records, limits, publication)?.with_input_sources(
+        inputs
+            .iter()
+            .map(|input| input.evidence(1).input())
+            .collect(),
+        limits,
+    )
+}
+
+fn check_input_bytes(inputs: &[ResourceInput], limits: &ResourceLimits) -> Result<()> {
     let mut input_bytes = 0usize;
     for input in inputs {
         input_bytes = input_bytes
@@ -436,6 +566,14 @@ pub(super) fn parse(
             return Err(limit("combined resource input byte limit exceeded"));
         }
     }
+    Ok(())
+}
+
+fn parse_all_records(
+    inputs: &[ResourceInput],
+    limits: &ResourceLimits,
+    publication: &PublicationLimits,
+) -> Result<Vec<(ExternalResource, ResourceSource)>> {
     let mut records = Vec::new();
     for input in inputs {
         let resources = match input.format {
@@ -445,17 +583,14 @@ pub(super) fn parse(
         if resources.len() > limits.catalog_items.saturating_sub(records.len()) {
             return Err(limit("combined external resource count exceeded"));
         }
-        for (index, resource) in resources.into_iter().enumerate() {
-            records.push((resource, input.evidence(index + 1)));
-        }
+        records.extend(
+            resources
+                .into_iter()
+                .enumerate()
+                .map(|(index, resource)| (resource, input.evidence(index + 1))),
+        );
     }
-    ExternalResourceCollection::new(records, limits, publication)?.with_input_sources(
-        inputs
-            .iter()
-            .map(|input| input.evidence(1).input())
-            .collect(),
-        limits,
-    )
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -682,7 +817,10 @@ mod tests {
             uri: "file:///captured/reading.yaml".into(),
             text: YAML.into(),
         }];
-        let artifacts = HashMap::from([("data".into(), RuntimeArtifact::DataSources(sources))]);
+        let artifacts = HashMap::from([(
+            "data".into(),
+            RuntimeArtifact::text(crate::tasks::TextSourceKind::Data, sources),
+        )]);
         let mut consumed = Vec::new();
         let mut diagnostics = Vec::new();
         let result = NodeExecutor {

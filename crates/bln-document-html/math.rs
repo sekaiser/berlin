@@ -50,60 +50,33 @@ impl MathRenderings {
 
     fn blocks(&mut self, blocks: &[Block]) -> Result<(), Error> {
         for block in blocks {
-            match block {
-                Block::Math { tex } => self.insert(tex, true)?,
-                Block::Equation(equation) => self.insert(&equation.tex, true)?,
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
-                    self.inlines(content)?
-                }
-                Block::Section { title, blocks, .. } => {
-                    self.inlines(title)?;
-                    self.blocks(blocks)?;
-                }
-                Block::BlockQuote { blocks }
-                | Block::Component { blocks, .. }
-                | Block::FootnoteDefinition { blocks, .. } => self.blocks(blocks)?,
-                Block::List(list) => {
-                    for item in &list.items {
-                        self.blocks(&item.blocks)?;
-                    }
-                }
-                Block::Table(table) => {
-                    for row in &table.rows {
-                        for cell in &row.cells {
-                            self.inlines(cell)?;
-                        }
-                    }
-                }
-                Block::Code(code) => {
-                    if let Some(caption) = &code.caption {
-                        self.inlines(caption)?;
-                    }
-                }
-                Block::Figure(_) | Block::Html { .. } | Block::ThematicBreak => {}
-            }
+            self.block(block)?;
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, block: &Block) -> Result<(), Error> {
+        match block {
+            Block::Math { tex } => return self.insert(tex, true),
+            Block::Equation(equation) => return self.insert(&equation.tex, true),
+            _ => {}
+        }
+        for passage in block.inline_passages() {
+            self.inlines(passage)?;
+        }
+        for children in block.child_blocks() {
+            self.blocks(children)?;
         }
         Ok(())
     }
 
     fn inlines(&mut self, inlines: &[Inline]) -> Result<(), Error> {
         for inline in inlines {
-            match inline {
-                Inline::Math { tex } => self.insert(tex, false)?,
-                Inline::Emphasis { content }
-                | Inline::Strong { content }
-                | Inline::Strikethrough { content }
-                | Inline::CrossReference { content, .. }
-                | Inline::Link { content, .. } => self.inlines(content)?,
-                Inline::DocumentLink(link) => self.inlines(&link.content)?,
-                // Image descriptions are plain text, not typeset mathematics.
-                Inline::Text { .. }
-                | Inline::Code { .. }
-                | Inline::Image { .. }
-                | Inline::Html { .. }
-                | Inline::SoftBreak
-                | Inline::LineBreak
-                | Inline::FootnoteReference { .. } => {}
+            if let Inline::Math { tex } = inline {
+                self.insert(tex, false)?;
+            }
+            if let Some(content) = inline.child_inlines() {
+                self.inlines(content)?;
             }
         }
         Ok(())

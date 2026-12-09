@@ -111,24 +111,31 @@ fn publish_with(
 ) -> Result<Publication, Error> {
     let previous = read(path, &release.id)?;
     remote.preflight(release)?;
-    if let Some(mut record) = previous {
-        record.refresh(remote)?;
-        save(path, &mut record)?;
-        if record.status != Status::Prepared {
-            return Ok(record);
-        }
-        let commit = remote.prepare(release)?;
-        if commit != record.commit {
-            record.status = Status::Conflict;
-            save(path, &mut record)?;
-            bail!("remote changed during recovery; inspect the publication before retrying");
-        }
-        push_and_record(path, record, remote)
-    } else {
-        let commit = remote.prepare(release)?;
-        let record = Publication::prepared(release, commit);
-        push_and_record(path, record, remote)
+    let record = match previous {
+        Some(record) => return resume_publication(release, path, remote, record),
+        None => Publication::prepared(release, remote.prepare(release)?),
+    };
+    push_and_record(path, record, remote)
+}
+
+fn resume_publication(
+    release: &WebsiteRelease,
+    path: &Path,
+    remote: &mut impl PagesRemote,
+    mut record: Publication,
+) -> Result<Publication, Error> {
+    record.refresh(remote)?;
+    save(path, &mut record)?;
+    if record.status != Status::Prepared {
+        return Ok(record);
     }
+    let commit = remote.prepare(release)?;
+    if commit != record.commit {
+        record.status = Status::Conflict;
+        save(path, &mut record)?;
+        bail!("remote changed during recovery; inspect the publication before retrying");
+    }
+    push_and_record(path, record, remote)
 }
 
 fn push_and_record(
@@ -160,19 +167,31 @@ pub(crate) fn inspect(project: &Project, id: &str, refresh: bool) -> Result<Publ
     release::validate_id(id)?;
     let _lock = ProjectLock::acquire(project.root())?;
     let release = release::open(project, id)?;
+    let path = publication_record_path(project, id)?;
+    let mut record = read(&path, id)?.context("release has no publication record")?;
+    if refresh {
+        refresh_github(&release, &path, &mut record)?;
+    }
+    Ok(record)
+}
+
+fn publication_record_path(project: &Project, id: &str) -> Result<std::path::PathBuf, Error> {
     let directory = project.root().join(".berlin/publications");
     if !super::state::active(project.root())? {
         release::ensure_directory(&directory)?;
     }
-    let path = directory.join(format!("{id}.json"));
-    let mut record = read(&path, id)?.context("release has no publication record")?;
-    if refresh {
-        let mut remote = github_pages::GitHubPages::new(&release)?;
-        remote.preflight(&release)?;
-        record.refresh(&mut remote)?;
-        save(&path, &mut record)?;
-    }
-    Ok(record)
+    Ok(directory.join(format!("{id}.json")))
+}
+
+fn refresh_github(
+    release: &WebsiteRelease,
+    path: &Path,
+    record: &mut Publication,
+) -> Result<(), Error> {
+    let mut remote = github_pages::GitHubPages::new(release)?;
+    remote.preflight(release)?;
+    record.refresh(&mut remote)?;
+    save(path, record)
 }
 
 fn save(path: &Path, record: &mut Publication) -> Result<(), Error> {

@@ -58,40 +58,11 @@ pub(crate) fn validate(
 ) -> Result<Vec<HistoryEntry>, Error> {
     let mut history = Vec::<HistoryEntry>::new();
     for (id, approval) in approvals {
-        approval.snapshot.validate()?;
-        if approval.review_id != id
-            || approval.snapshot.id()? != id
-            || !approval.snapshot.approval_allowed()
-        {
-            bail!("announcement approval does not match its review ID or text policy");
-        }
+        validate_stored_approval(&approval, &id)?;
         let publication = publications.remove(&id);
         if let Some(publication) = &publication {
-            let evidence_valid = match (&publication.evidence, publication.schema_version) {
-                (super::Evidence::UserReported, 1) => true,
-                (super::Evidence::ApiAcknowledged | super::Evidence::ApiVerified, 2) => {
-                    approval.snapshot.channel == super::Channel::LinkedIn
-                        && approval.snapshot.linkedin.is_some()
-                }
-                _ => false,
-            };
-            if !evidence_valid
-                || publication.review_id != id
-                || approval
-                    .snapshot
-                    .publication_url(publication.post_url.as_str())?
-                    != publication.post_url
-            {
-                bail!("invalid manual publication record");
-            }
-            for entry in &history {
-                if let Some(previous) = &entry.publication
-                    && (previous.post_url == publication.post_url
-                        || entry.approval.snapshot.same_revision(&approval.snapshot))
-                {
-                    bail!("conflicting duplicate manual publication records");
-                }
-            }
+            validate_stored_publication(publication, &approval, &id)?;
+            reject_duplicate_publication(publication, &approval, &history)?;
         }
         history.push(HistoryEntry {
             approval,
@@ -102,6 +73,61 @@ pub(crate) fn validate(
         bail!("manual publication record has no matching approval");
     }
     Ok(history)
+}
+
+fn validate_stored_approval(approval: &Approval, id: &str) -> Result<(), Error> {
+    approval.snapshot.validate()?;
+    if approval.review_id != id
+        || approval.snapshot.id()? != id
+        || !approval.snapshot.approval_allowed()
+    {
+        bail!("announcement approval does not match its review ID or text policy");
+    }
+    Ok(())
+}
+
+fn validate_stored_publication(
+    publication: &Publication,
+    approval: &Approval,
+    id: &str,
+) -> Result<(), Error> {
+    if !valid_evidence(publication, approval)
+        || publication.review_id != id
+        || approval
+            .snapshot
+            .publication_url(publication.post_url.as_str())?
+            != publication.post_url
+    {
+        bail!("invalid manual publication record");
+    }
+    Ok(())
+}
+
+fn valid_evidence(publication: &Publication, approval: &Approval) -> bool {
+    match (&publication.evidence, publication.schema_version) {
+        (super::Evidence::UserReported, 1) => true,
+        (super::Evidence::ApiAcknowledged | super::Evidence::ApiVerified, 2) => {
+            approval.snapshot.channel == super::Channel::LinkedIn
+                && approval.snapshot.linkedin.is_some()
+        }
+        _ => false,
+    }
+}
+
+fn reject_duplicate_publication(
+    publication: &Publication,
+    approval: &Approval,
+    history: &[HistoryEntry],
+) -> Result<(), Error> {
+    if history.iter().any(|entry| {
+        entry.publication.as_ref().is_some_and(|previous| {
+            previous.post_url == publication.post_url
+                || entry.approval.snapshot.same_revision(&approval.snapshot)
+        })
+    }) {
+        bail!("conflicting duplicate manual publication records");
+    }
+    Ok(())
 }
 
 pub(super) fn approve(project: &Project, approval: &Approval) -> Result<(), Error> {
@@ -167,26 +193,33 @@ fn read_records<T: DeserializeOwned>(
     paths.sort();
     let mut records = BTreeMap::new();
     for path in paths {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("invalid announcement record filename")?;
-        // Uncommitted writes are not records. A later successful write is exclusive.
-        if name.starts_with(".pending-") {
-            continue;
+        if let Some((id, value)) = read_record(&path, limit)? {
+            records.insert(id, value);
         }
-        let id = name
-            .strip_suffix(".json")
-            .context("unexpected file in announcement state")?;
-        release::validate_id(id)?;
-        let text = super::review::read_text(&path, limit as u64)?;
-        records.insert(
-            id.to_owned(),
-            serde_json::from_str(&text)
-                .with_context(|| format!("invalid announcement record {name}"))?,
-        );
     }
     Ok(records)
+}
+
+fn read_record<T: DeserializeOwned>(
+    path: &Path,
+    limit: usize,
+) -> Result<Option<(String, T)>, Error> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("invalid announcement record filename")?;
+    // Uncommitted writes are not records. A later successful write is exclusive.
+    if name.starts_with(".pending-") {
+        return Ok(None);
+    }
+    let id = name
+        .strip_suffix(".json")
+        .context("unexpected file in announcement state")?;
+    release::validate_id(id)?;
+    let text = super::review::read_text(path, limit as u64)?;
+    let value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid announcement record {name}"))?;
+    Ok(Some((id.to_owned(), value)))
 }
 
 fn exists(path: &Path) -> Result<bool, Error> {

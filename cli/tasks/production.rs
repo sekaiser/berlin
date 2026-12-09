@@ -20,17 +20,21 @@ use super::release;
 use html::Page;
 
 pub(super) fn validate_plan(plan: &PipelinePlan) -> Result<(), Error> {
+    production_website(plan).map(|_| ())
+}
+
+fn production_website(plan: &PipelinePlan) -> Result<(&berlin_core::PipelineNode, &Url), Error> {
     let node = release::website_output(plan)?;
     let config = node
         .operation
         .website_config()
         .context("website renderer requires configuration")?;
-    release::validate_url(
-        config
-            .url
-            .as_ref()
-            .context("production requires a website URL")?,
-    )
+    let url = config
+        .url
+        .as_ref()
+        .context("production requires a website URL")?;
+    release::validate_url(url)?;
+    Ok((node, url))
 }
 
 pub(super) fn prepare(
@@ -38,34 +42,34 @@ pub(super) fn prepare(
     staging: &Path,
     artifacts: &HashMap<berlin_core::NodeId, super::RuntimeArtifact>,
 ) -> Result<(), Error> {
-    validate_plan(plan)?;
-    let node = release::website_output(plan)?;
-    let config = node
-        .operation
-        .website_config()
-        .context("website renderer requires configuration")?;
+    let (node, url) = production_website(plan)?;
     let root = staging.join(
         node.output_path
             .as_ref()
             .context("website has no output directory")?,
     );
+    finish_with_outbound(&root, url, declared_original_urls(artifacts)?)
+}
+
+fn declared_original_urls(
+    artifacts: &HashMap<berlin_core::NodeId, super::RuntimeArtifact>,
+) -> Result<HashSet<String>, Error> {
     let mut outbound = HashSet::new();
     for artifact in artifacts.values() {
-        if let super::RuntimeArtifact::Composed(composed) = artifact {
-            for entry in composed.catalog().resources() {
-                if let Some(url) = entry.original_url() {
-                    let mut url = Url::parse(url)?;
-                    url.set_fragment(None);
-                    outbound.insert(url.to_string());
-                }
-            }
+        let super::RuntimeArtifact::Composed(composed) = artifact else {
+            continue;
+        };
+        for source in composed
+            .catalog()
+            .resources()
+            .filter_map(|entry| entry.original_url())
+        {
+            let mut url = Url::parse(source)?;
+            url.set_fragment(None);
+            outbound.insert(url.into());
         }
     }
-    finish_with_outbound(
-        &root,
-        config.url.as_ref().context("website has no URL")?,
-        outbound,
-    )
+    Ok(outbound)
 }
 
 /// The caller owns this disposable directory. Failure never installs its contents.
@@ -79,7 +83,37 @@ fn finish_with_outbound(root: &Path, url: &Url, outbound: HashSet<String>) -> Re
     release::inventory(root)?;
     release::add_notices(root)?;
     let files = release::inventory(root)?;
-    for file in &files {
+    let mut site = prepare_site(root, url, outbound, files)?;
+    site.validate_pages()?;
+    site.write_discovery_files()?;
+    site.known
+        .extend(["sitemap.xml", "robots.txt", ".nojekyll"].map(str::to_owned));
+    site.prepare_assets()?;
+    site.prepare_pages()
+}
+
+fn prepare_site<'a>(
+    root: &'a Path,
+    url: &Url,
+    outbound: HashSet<String>,
+    files: Vec<release::ReleaseFile>,
+) -> Result<ProductionSite<'a>, Error> {
+    validate_output_files(&files)?;
+    let pages = read_pages(root, &files)?;
+    let base = Url::parse(&format!("{}/", url.as_str().trim_end_matches('/')))?;
+    Ok(ProductionSite {
+        outbound,
+        root,
+        base,
+        pages,
+        known: files.into_iter().map(|file| file.path).collect(),
+        hashes: HashMap::new(),
+        processing: HashSet::new(),
+    })
+}
+
+fn validate_output_files(files: &[release::ReleaseFile]) -> Result<(), Error> {
+    for file in files {
         let path = file.path.to_ascii_lowercase();
         if path.ends_with(".org") || path.ends_with(".csv") || path.contains(".ds_store") {
             bail!("Source/private file in release: {}", file.path);
@@ -88,6 +122,13 @@ fn finish_with_outbound(root: &Path, url: &Url, outbound: HashSet<String>) -> Re
             bail!("Preview-only asset in release: {}", file.path);
         }
     }
+    Ok(())
+}
+
+fn read_pages(
+    root: &Path,
+    files: &[release::ReleaseFile],
+) -> Result<BTreeMap<String, Page>, Error> {
     let pages = files
         .iter()
         .filter(|file| file.path.ends_with(".html"))
@@ -96,37 +137,7 @@ fn finish_with_outbound(root: &Path, url: &Url, outbound: HashSet<String>) -> Re
     if !pages.contains_key("index.html") {
         bail!("production needs index.html");
     }
-    let base = Url::parse(&format!("{}/", url.as_str().trim_end_matches('/')))?;
-    let mut site = ProductionSite {
-        outbound,
-        root,
-        base,
-        pages,
-        known: files.into_iter().map(|file| file.path).collect(),
-        hashes: HashMap::new(),
-        processing: HashSet::new(),
-    };
-    site.validate_pages()?;
-    site.write_discovery_files()?;
-    site.known
-        .extend(["sitemap.xml", "robots.txt", ".nojekyll"].map(str::to_owned));
-    // Process every stylesheet, including unreferenced ones, in a stable order.
-    let mut styles = site
-        .known
-        .iter()
-        .filter(|name| name.ends_with(".css"))
-        .cloned()
-        .collect::<Vec<_>>();
-    styles.sort();
-    for name in styles {
-        site.asset_hash(&name)?;
-    }
-    for name in site.pages.keys().cloned().collect::<Vec<_>>() {
-        let source = fs::read_to_string(root.join(&name))?;
-        let output = site.rewrite_html(&name, &source)?;
-        fs::write(root.join(name), output)?;
-    }
-    Ok(())
+    Ok(pages)
 }
 
 struct ProductionSite<'a> {
@@ -140,6 +151,30 @@ struct ProductionSite<'a> {
 }
 
 impl ProductionSite<'_> {
+    fn prepare_assets(&mut self) -> Result<(), Error> {
+        // Process every stylesheet, including unreferenced ones, in a stable order.
+        let mut styles = self
+            .known
+            .iter()
+            .filter(|name| name.ends_with(".css"))
+            .cloned()
+            .collect::<Vec<_>>();
+        styles.sort();
+        for name in styles {
+            self.asset_hash(&name)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_pages(&mut self) -> Result<(), Error> {
+        for name in self.pages.keys().cloned().collect::<Vec<_>>() {
+            let source = fs::read_to_string(self.root.join(&name))?;
+            let output = self.rewrite_html(&name, &source)?;
+            fs::write(self.root.join(name), output)?;
+        }
+        Ok(())
+    }
+
     fn asset_hash(&mut self, name: &str) -> Result<String, Error> {
         if let Some(hash) = self.hashes.get(name) {
             return Ok(hash.clone());

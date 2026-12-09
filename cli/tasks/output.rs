@@ -258,13 +258,7 @@ fn recover_interrupted_commit(project_root: &Path) -> Result<(), Error> {
     if !journal_path.is_file() {
         return Ok(());
     }
-    let journal: CommitJournal = serde_json::from_slice(&fs::read(&journal_path)?)?;
-    if !is_confined(&journal.output)
-        || !is_temporary_directory(&journal.staging_directory, ".berlin-stage-")
-        || !is_temporary_directory(&journal.backup_directory, ".berlin-backup-")
-    {
-        bail!("Refusing unsafe transaction recovery metadata");
-    }
+    let journal = CommitJournal::load(&journal_path)?;
 
     let destination = project_root.join(&journal.output);
     let staging_directory = project_root.join(&journal.staging_directory);
@@ -272,26 +266,57 @@ fn recover_interrupted_commit(project_root: &Path) -> Result<(), Error> {
     let backup_directory = project_root.join(&journal.backup_directory);
     let backup = backup_directory.join("output");
 
-    if journal.had_destination && backup.exists() {
-        if !destination.exists() {
-            fs::rename(&backup, &destination)
-                .with_context(|| format!("Unable to restore output from {}", backup.display()))?;
-        } else if staged.exists() {
-            // Installation has not completed. An unexpected destination must not
-            // cause recovery to discard the previous output or overwrite new data.
-            bail!(
-                "Unable to recover output: destination {} already exists; backup preserved at {}; journal: {}",
-                destination.display(),
-                backup.display(),
-                journal_path.display(),
-            );
-        }
+    if journal.had_destination {
+        restore_previous_output(&destination, &staged, &backup, &journal_path)?;
     }
 
     remove_path(&staging_directory)?;
     remove_path(&backup_directory)?;
     fs::remove_file(journal_path)?;
     log::warn!("Recovered an interrupted Berlin output transaction");
+    Ok(())
+}
+
+impl CommitJournal {
+    fn load(path: &Path) -> Result<Self, Error> {
+        let journal: Self = serde_json::from_slice(&fs::read(path)?)?;
+        journal.validate_paths()?;
+        Ok(journal)
+    }
+
+    fn validate_paths(&self) -> Result<(), Error> {
+        if !is_confined(&self.output)
+            || !is_temporary_directory(&self.staging_directory, ".berlin-stage-")
+            || !is_temporary_directory(&self.backup_directory, ".berlin-backup-")
+        {
+            bail!("Refusing unsafe transaction recovery metadata");
+        }
+
+        Ok(())
+    }
+}
+
+fn restore_previous_output(
+    destination: &Path,
+    staged: &Path,
+    backup: &Path,
+    journal_path: &Path,
+) -> Result<(), Error> {
+    if !backup.exists() {
+        return Ok(());
+    }
+    if !destination.exists() {
+        fs::rename(backup, destination)
+            .with_context(|| format!("Unable to restore output from {}", backup.display()))?;
+    } else if staged.exists() {
+        // Preserve the backup if installation never completed.
+        bail!(
+            "Unable to recover output: destination {} already exists; backup preserved at {}; journal: {}",
+            destination.display(),
+            backup.display(),
+            journal_path.display(),
+        );
+    }
     Ok(())
 }
 

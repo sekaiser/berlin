@@ -73,27 +73,8 @@ pub(super) fn seal(
         super::RuntimeArtifact::Composed(composed) => Some(composed),
         _ => None,
     })?;
-    let documents = match composed {
-        berlin_publication::ComposedArtifact::Site(site) => {
-            Some(DocumentInventory::from_site(site)?)
-        }
-        berlin_publication::ComposedArtifact::Single(_) => None,
-    };
-    let articles = match composed {
-        berlin_publication::ComposedArtifact::Site(site) => {
-            let url = node
-                .operation
-                .website_config()
-                .and_then(|c| c.url.as_ref())
-                .context("missing website URL")?;
-            Some(super::announcement::packages::capture(site, url, &source)?)
-        }
-        _ => None,
-    };
-    let limits = Some(composed.catalog().limits());
-    seal_output(
-        project, pipeline, node, &source, documents, articles, limits,
-    )
+    let content = ReleaseContent::capture(composed, node, &source)?;
+    seal_output(project, pipeline, node, &source, content)
 }
 
 /// Import externally prepared bytes. The selected pipeline declares identity and
@@ -114,7 +95,13 @@ pub(crate) fn from_directory(
     ensure_directory(&source)?;
     let source = source.canonicalize()?;
     // Imported bytes have no verified relationship to the current authoring inputs.
-    seal_output(project, pipeline, node, &source, None, None, None)
+    seal_output(
+        project,
+        pipeline,
+        node,
+        &source,
+        ReleaseContent::PreparedDirectory,
+    )
 }
 
 pub(super) fn website_output(plan: &PipelinePlan) -> Result<&PipelineNode, Error> {
@@ -143,15 +130,82 @@ pub(super) fn website_output(plan: &PipelinePlan) -> Result<&PipelineNode, Error
     Ok(node)
 }
 
+enum ReleaseContent<'a> {
+    PreparedDirectory,
+    Single(&'a berlin_publication::PublicationLimits),
+    Site {
+        documents: DocumentInventory,
+        articles: Vec<u8>,
+        limits: &'a berlin_publication::PublicationLimits,
+    },
+}
+
+impl<'a> ReleaseContent<'a> {
+    fn capture(
+        composed: &'a berlin_publication::ComposedArtifact,
+        node: &PipelineNode,
+        source: &Path,
+    ) -> Result<Self, Error> {
+        let limits = composed.catalog().limits();
+        let berlin_publication::ComposedArtifact::Site(site) = composed else {
+            return Ok(Self::Single(limits));
+        };
+        let documents = DocumentInventory::from_site(site)?;
+        let url = node
+            .operation
+            .website_config()
+            .and_then(|config| config.url.as_ref())
+            .context("missing website URL")?;
+        let articles = super::announcement::packages::capture(site, url, source)?;
+        Ok(Self::Site {
+            documents,
+            articles,
+            limits,
+        })
+    }
+
+    fn limits(&self) -> Option<&berlin_publication::PublicationLimits> {
+        match self {
+            Self::PreparedDirectory => None,
+            Self::Single(limits) | Self::Site { limits, .. } => Some(limits),
+        }
+    }
+
+    fn attach(self, temporary: &Path, manifest: &mut Manifest) -> Result<(), Error> {
+        if let Self::Site {
+            documents,
+            articles,
+            ..
+        } = self
+        {
+            manifest.articles = Some(write_articles(temporary, &articles)?);
+            manifest.documents = Some(documents);
+            manifest.schema_version = 3;
+        }
+        Ok(())
+    }
+}
+
 fn seal_output(
     project: &Project,
     pipeline: &str,
     node: &PipelineNode,
     source: &Path,
-    documents: Option<DocumentInventory>,
-    articles: Option<Vec<u8>>,
-    publication_limits: Option<&berlin_publication::PublicationLimits>,
+    content: ReleaseContent<'_>,
 ) -> Result<WebsiteRelease, Error> {
+    let mut manifest = manifest_identity(pipeline, node)?;
+    let source_files = inventory(source)?;
+    let releases = prepare_release_directory(project.root(), source)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".preparing-")
+        .tempdir_in(&releases)?;
+    let site = temporary.path().join("site");
+    manifest.files = stage_site(source, &site, &source_files, &manifest, content.limits())?;
+    content.attach(temporary.path(), &mut manifest)?;
+    install_release(project, &releases, &temporary, &manifest)
+}
+
+fn manifest_identity(pipeline: &str, node: &PipelineNode) -> Result<Manifest, Error> {
     let config = node
         .operation
         .website_config()
@@ -166,90 +220,113 @@ fn seal_output(
         .clone()
         .context("website needs .deploy_to(github_pages(\"owner/repository\"))")?;
     destination.validate().map_err(Error::msg)?;
-    let files = inventory(source)?;
-    // Check before creating state: even an invalid input must remain untouched.
-    if project
-        .root()
+    Ok(Manifest {
+        schema_version: 1,
+        berlin_version: crate::version::berlin().to_string(),
+        pipeline: pipeline.into(),
+        website_node: node.id.as_str().into(),
+        url,
+        destination,
+        files: Vec::new(),
+        documents: None,
+        articles: None,
+    })
+}
+
+fn prepare_release_directory(root: &Path, source: &Path) -> Result<PathBuf, Error> {
+    // Check before creating state so even an invalid source remains untouched.
+    if root
         .canonicalize()?
         .join(".berlin/releases")
         .starts_with(source.canonicalize()?)
     {
         bail!("prepared website directory must not contain release state");
     }
-    let releases = state_directory(project.root(), "releases")?;
-    let temporary = tempfile::Builder::new()
-        .prefix(".preparing-")
-        .tempdir_in(&releases)?;
-    let site = temporary.path().join("site");
-    // Add support files only to our private copy, never the caller's directory.
-    copy_site(source, &site, &files)?;
-    add_file(&site, ".nojekyll", b"")?;
-    let DeploymentTarget::GitHubPages { repository } = &destination;
+    state_directory(root, "releases")
+}
+
+fn stage_site(
+    source: &Path,
+    site: &Path,
+    files: &[ReleaseFile],
+    manifest: &Manifest,
+    publication_limits: Option<&berlin_publication::PublicationLimits>,
+) -> Result<Vec<ReleaseFile>, Error> {
+    // Add support files only to our private copy.
+    copy_site(source, site, files)?;
+    add_file(site, ".nojekyll", b"")?;
+    add_pages_domain(site, &manifest.destination, &manifest.url)?;
+    add_notices(site)?;
+    if let Some(limits) = publication_limits {
+        finalize_publication_manifest(site, limits)?;
+    }
+    let files = inventory(site)?;
+    validate_site(site, &files)?;
+    Ok(files)
+}
+
+fn add_pages_domain(site: &Path, destination: &DeploymentTarget, url: &Url) -> Result<(), Error> {
+    let DeploymentTarget::GitHubPages { repository } = destination;
     let owner = repository.split('/').next().expect("validated repository");
     let default_host = format!("{}.github.io", owner.to_lowercase());
-    if url.host_str() != Some(default_host.as_str()) {
-        add_file(
-            &site,
-            "CNAME",
-            format!("{}\n", url.host_str().expect("validated URL")).as_bytes(),
-        )?;
+    let host = url.host_str().expect("validated URL");
+    if host != default_host {
+        add_file(site, "CNAME", format!("{host}\n").as_bytes())?;
     } else if site.join("CNAME").try_exists()? {
         bail!("default github.io release must not contain a custom-domain CNAME");
     }
-    add_notices(&site)?;
-    if let Some(limits) = publication_limits {
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(site.join("publication.json"))?)?;
-        let production = manifest
-            .get("output")
-            .and_then(|output| output.get("processing"))
-            .and_then(serde_json::Value::as_str)
-            == Some("berlin-production/v1");
-        super::composed::finalize_manifest(&site, false, production, limits)?;
-    }
-    let files = inventory(&site)?;
-    validate_site(&site, &files)?;
-    let articles = articles
-        .map(|bytes| -> Result<ReleaseFile, Error> {
-            let file = ReleaseFile {
-                path: "articles.json".into(),
-                bytes: bytes.len() as u64,
-                sha256: digest(&bytes),
-            };
-            let mut output = File::create(temporary.path().join(&file.path))?;
-            output.write_all(&bytes)?;
-            output.sync_all()?;
-            Ok(file)
-        })
-        .transpose()?;
-    let manifest = Manifest {
-        schema_version: if articles.is_some() {
-            3
-        } else if documents.is_some() {
-            2
-        } else {
-            1
-        },
-        berlin_version: crate::version::berlin().to_string(),
-        pipeline: pipeline.into(),
-        website_node: node.id.as_str().into(),
-        url,
-        destination,
-        files,
-        documents,
-        articles,
+    Ok(())
+}
+
+fn finalize_publication_manifest(
+    site: &Path,
+    limits: &berlin_publication::PublicationLimits,
+) -> Result<(), Error> {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(site.join("publication.json"))?)?;
+    let production = manifest
+        .get("output")
+        .and_then(|output| output.get("processing"))
+        .and_then(serde_json::Value::as_str)
+        == Some("berlin-production/v1");
+    super::composed::finalize_manifest(site, false, production, limits)
+}
+
+fn write_articles(directory: &Path, bytes: &[u8]) -> Result<ReleaseFile, Error> {
+    let file = ReleaseFile {
+        path: "articles.json".into(),
+        bytes: bytes.len() as u64,
+        sha256: digest(bytes),
     };
-    validate_document_inventory(&manifest)?;
-    let id = digest(&serde_json::to_vec(&manifest)?);
+    write_synced_file(&directory.join(&file.path), bytes)?;
+    Ok(file)
+}
+
+fn install_release(
+    project: &Project,
+    releases: &Path,
+    temporary: &tempfile::TempDir,
+    manifest: &Manifest,
+) -> Result<WebsiteRelease, Error> {
+    validate_document_inventory(manifest)?;
+    let id = digest(&serde_json::to_vec(manifest)?);
     let directory = releases.join(&id);
-    if directory.try_exists()? {
-        return register(project, open(project, &id)?);
+    if !directory.try_exists()? {
+        persist_release(temporary, &directory, releases, manifest)?;
     }
-    sync_tree(&site)?;
-    atomic_json(&temporary.path().join("manifest.json"), &manifest)?;
-    fs::rename(temporary.path(), &directory)?;
-    sync_directory(&releases)?;
     register(project, open(project, &id)?)
+}
+
+fn persist_release(
+    temporary: &tempfile::TempDir,
+    directory: &Path,
+    releases: &Path,
+    manifest: &Manifest,
+) -> Result<(), Error> {
+    sync_tree(&temporary.path().join("site"))?;
+    atomic_json(&temporary.path().join("manifest.json"), manifest)?;
+    fs::rename(temporary.path(), directory)?;
+    sync_directory(releases)
 }
 
 fn register(project: &Project, release: WebsiteRelease) -> Result<WebsiteRelease, Error> {
@@ -281,10 +358,24 @@ pub(crate) fn open(project: &Project, id: &str) -> Result<WebsiteRelease, Error>
     ensure_directory(&releases)?;
     let directory = releases.join(id);
     ensure_directory(&directory)?;
-    let manifest_path = directory.join("manifest.json");
-    ensure_file(&manifest_path)?;
-    let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
+    let manifest = read_manifest(&directory, id)?;
+    verify_bundle(&directory, &manifest)?;
+    Ok(WebsiteRelease {
+        id: id.into(),
+        manifest,
+        directory,
+    })
+}
+
+fn read_manifest(directory: &Path, id: &str) -> Result<Manifest, Error> {
+    let path = directory.join("manifest.json");
+    ensure_file(&path)?;
+    let manifest = serde_json::from_slice(&fs::read(path)?)?;
     validate_manifest(&manifest, id)?;
+    Ok(manifest)
+}
+
+fn verify_bundle(directory: &Path, manifest: &Manifest) -> Result<(), Error> {
     let site = directory.join("site");
     let files = inventory(&site)?;
     if files != manifest.files {
@@ -292,13 +383,9 @@ pub(crate) fn open(project: &Project, id: &str) -> Result<WebsiteRelease, Error>
     }
     validate_site(&site, &files)?;
     if let Some(file) = &manifest.articles {
-        read_verified_file(&directory, file, super::announcement::packages::LIMIT)?;
+        read_verified_file(directory, file, super::announcement::packages::LIMIT)?;
     }
-    Ok(WebsiteRelease {
-        id: id.into(),
-        manifest,
-        directory,
-    })
+    Ok(())
 }
 
 /// Verify the bytes actually consumed, including when a previously opened bundle
@@ -419,47 +506,59 @@ pub(crate) fn inventory(root: &Path) -> Result<Vec<ReleaseFile>, Error> {
 
 fn collect_files(root: &Path, directory: &Path, files: &mut Vec<ReleaseFile>) -> Result<(), Error> {
     for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        let relative = path.strip_prefix(root)?;
-        let name = relative
-            .to_str()
-            .context("release paths must be UTF-8")?
-            .to_owned();
-        if relative.components().any(is_control_path) {
-            bail!("private or Git control path in release: {name}");
-        }
-        if name.contains('\\') || name.chars().any(char::is_control) {
-            bail!("unsafe release path");
-        }
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_dir() {
-            collect_files(root, &path, files)?;
-        } else if metadata.is_file() {
-            // GitHub's ordinary Git transport rejects files at/over 100 MiB.
-            if metadata.len() >= 100 * 1024 * 1024 {
-                bail!("release file is too large for Git: {name}");
-            }
-            let mut file = File::open(&path)?;
-            let mut hasher = Sha256::new();
-            let mut buffer = [0; 64 * 1024];
-            loop {
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..count]);
-            }
-            files.push(ReleaseFile {
-                path: name,
-                bytes: metadata.len(),
-                sha256: hex(&hasher.finalize()),
-            });
-        } else {
-            bail!("release contains a symlink or special file: {name}");
-        }
+        collect_entry(root, &entry?.path(), files)?;
     }
     Ok(())
+}
+
+fn collect_entry(root: &Path, path: &Path, files: &mut Vec<ReleaseFile>) -> Result<(), Error> {
+    let name = release_path(root, path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        collect_files(root, path, files)?;
+    } else if metadata.is_file() {
+        files.push(inventory_entry(path, name, metadata.len())?);
+    } else {
+        bail!("release contains a symlink or special file: {name}");
+    }
+    Ok(())
+}
+
+fn release_path(root: &Path, path: &Path) -> Result<String, Error> {
+    let relative = path.strip_prefix(root)?;
+    let name = relative
+        .to_str()
+        .context("release paths must be UTF-8")?
+        .to_owned();
+    if relative.components().any(is_control_path) {
+        bail!("private or Git control path in release: {name}");
+    }
+    if name.contains('\\') || name.chars().any(char::is_control) {
+        bail!("unsafe release path");
+    }
+    Ok(name)
+}
+
+fn inventory_entry(path: &Path, name: String, bytes: u64) -> Result<ReleaseFile, Error> {
+    // GitHub's ordinary Git transport rejects files at/over 100 MiB.
+    if bytes >= 100 * 1024 * 1024 {
+        bail!("release file is too large for Git: {name}");
+    }
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(ReleaseFile {
+        path: name,
+        bytes,
+        sha256: hex(&hasher.finalize()),
+    })
 }
 
 fn is_control_path(component: Component<'_>) -> bool {
@@ -486,17 +585,20 @@ pub(crate) fn copy_site(
 ) -> Result<(), Error> {
     fs::create_dir(destination)?;
     for file in files {
-        let target = destination.join(&file.path);
-        fs::create_dir_all(target.parent().context("file has no parent")?)?;
-        let mut output = File::create(&target)?;
-        std::io::copy(&mut File::open(source.join(&file.path))?, &mut output)?;
-        output.sync_all()?;
+        copy_release_file(&source.join(&file.path), &destination.join(&file.path))?;
     }
     if inventory(destination)? != files {
         bail!("release changed during copying");
     }
     sync_tree(destination)?;
     Ok(())
+}
+
+fn copy_release_file(source: &Path, target: &Path) -> Result<(), Error> {
+    fs::create_dir_all(target.parent().context("file has no parent")?)?;
+    let mut output = File::create(target)?;
+    std::io::copy(&mut File::open(source)?, &mut output)?;
+    output.sync_all().map_err(Into::into)
 }
 
 fn add_file(root: &Path, path: &str, bytes: &[u8]) -> Result<(), Error> {
@@ -506,13 +608,16 @@ fn add_file(root: &Path, path: &str, bytes: &[u8]) -> Result<(), Error> {
         if fs::read(&path)? != bytes {
             bail!("release notice conflicts with {}", path.display());
         }
-    } else {
-        fs::create_dir_all(path.parent().context("file has no parent")?)?;
-        let mut file = File::create(path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        return Ok(());
     }
-    Ok(())
+    fs::create_dir_all(path.parent().context("file has no parent")?)?;
+    write_synced_file(&path, bytes)
+}
+
+fn write_synced_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all().map_err(Into::into)
 }
 
 pub(crate) fn state_directory(root: &Path, name: &str) -> Result<PathBuf, Error> {
@@ -529,11 +634,20 @@ pub(crate) fn state_directory(root: &Path, name: &str) -> Result<PathBuf, Error>
 }
 
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), Error> {
+    atomic_file(path, |file| {
+        serde_json::to_writer_pretty(&mut *file, value)?;
+        Ok(file.write_all(b"\n")?)
+    })
+}
+
+pub(crate) fn atomic_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), Error>,
+) -> Result<(), Error> {
     let parent = path.parent().context("state file has no parent")?;
     ensure_directory(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.write_all(b"\n")?;
+    write(file.as_file_mut())?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
     sync_directory(parent)

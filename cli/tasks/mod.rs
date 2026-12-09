@@ -39,17 +39,39 @@ struct SourceFile {
     text: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TextSourceKind {
+    Org,
+    Markdown,
+    Data,
+    Css,
+}
+
+impl TextSourceKind {
+    fn plan_kind(self) -> ArtifactKind {
+        match self {
+            Self::Org => ArtifactKind::OrgSources,
+            Self::Markdown => ArtifactKind::MarkdownSources,
+            Self::Data => ArtifactKind::DataSources,
+            Self::Css => ArtifactKind::CssSources,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TextSources {
+    kind: TextSourceKind,
+    files: Vec<SourceFile>,
+}
+
 #[derive(Clone, Debug)]
 enum RuntimeArtifact {
     Catalog(berlin_publication::PublicationCatalog),
     Composed(berlin_publication::ComposedArtifact),
     LatexSources(Vec<paper::Source>),
-    OrgSources(Vec<SourceFile>),
-    MarkdownSources(Vec<SourceFile>),
+    TextSources(TextSources),
     Documents(std::sync::Arc<DocumentCollection>),
-    DataSources(Vec<SourceFile>),
     ExternalResources(berlin_publication::ExternalResourceCollection),
-    CssSources(Vec<SourceFile>),
     StaticSources {
         source_root: PathBuf,
         snapshot: std::sync::Arc<Vec<graphics::Input>>,
@@ -57,17 +79,31 @@ enum RuntimeArtifact {
 }
 
 impl RuntimeArtifact {
+    fn text(kind: TextSourceKind, files: Vec<SourceFile>) -> Self {
+        Self::TextSources(TextSources { kind, files })
+    }
+
+    fn text_inputs(&self, kind: TextSourceKind) -> Option<&[SourceFile]> {
+        match self {
+            Self::TextSources(batch) if batch.kind == kind => Some(&batch.files),
+            _ => None,
+        }
+    }
+
+    fn has_empty_publication_input(&self) -> bool {
+        matches!(self, Self::TextSources(batch)
+            if matches!(batch.kind, TextSourceKind::Markdown | TextSourceKind::Data)
+                && batch.files.is_empty())
+    }
+
     fn kind(&self) -> ArtifactKind {
         match self {
             Self::Catalog(_) => ArtifactKind::Catalog,
             Self::Composed(_) => ArtifactKind::Composed,
             Self::LatexSources(_) => ArtifactKind::LatexSources,
-            Self::OrgSources(_) => ArtifactKind::OrgSources,
-            Self::MarkdownSources(_) => ArtifactKind::MarkdownSources,
+            Self::TextSources(batch) => batch.kind.plan_kind(),
             Self::Documents(_) => ArtifactKind::Documents,
-            Self::DataSources(_) => ArtifactKind::DataSources,
             Self::ExternalResources(_) => ArtifactKind::ExternalResources,
-            Self::CssSources(_) => ArtifactKind::CssSources,
             Self::StaticSources { .. } => ArtifactKind::StaticAssets,
         }
     }
@@ -217,11 +253,11 @@ mod runtime_tests {
     #[test]
     fn runtime_artifacts_report_their_plan_kinds() {
         assert_eq!(
-            RuntimeArtifact::OrgSources(Vec::new()).kind(),
+            RuntimeArtifact::text(super::TextSourceKind::Org, Vec::new()).kind(),
             ArtifactKind::OrgSources
         );
         assert_eq!(
-            RuntimeArtifact::MarkdownSources(Vec::new()).kind(),
+            RuntimeArtifact::text(super::TextSourceKind::Markdown, Vec::new()).kind(),
             ArtifactKind::MarkdownSources
         );
         assert_eq!(
@@ -229,7 +265,7 @@ mod runtime_tests {
             ArtifactKind::Documents
         );
         assert_eq!(
-            RuntimeArtifact::CssSources(Vec::new()).kind(),
+            RuntimeArtifact::text(super::TextSourceKind::Css, Vec::new()).kind(),
             ArtifactKind::CssSources
         );
     }

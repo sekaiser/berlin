@@ -22,58 +22,37 @@ impl Labels {
         let mut labels = Self::default();
         for line in aux.lines().map(str::trim) {
             if let Some(rest) = line.strip_prefix(r"\newlabel") {
-                let (id, rest) = group(rest)?;
-                let (fields, rest) = group(rest)?;
-                if !rest.trim().is_empty() {
-                    return Err(unsupported("trailing label data"));
-                }
-                let (number, fields) = group(fields)?;
-                let (_, fields) = group(fields)?; // printed page
-                let (_, fields) = group(fields)?; // title
-                let (destination, _) = group(fields)?; // hyperref target
-                validate_number(number)?;
-                let kind = destination.split('.').next().unwrap_or_default();
-                if !matches!(
-                    kind,
-                    "chapter"
-                        | "section"
-                        | "subsection"
-                        | "subsubsection"
-                        | "equation"
-                        | "table"
-                        | "figure"
-                ) {
-                    return Err(unsupported(format!(
-                        "label '{id}' has unsupported target kind '{kind}'"
-                    )));
-                }
-                if labels
-                    .references
-                    .insert(
-                        id.into(),
-                        Label {
-                            number: number.into(),
-                            kind: kind.into(),
-                        },
-                    )
-                    .is_some()
-                {
-                    return Err(unsupported(format!("duplicate TeX label '{id}'")));
-                }
+                labels.insert_reference(rest)?;
             } else if let Some(rest) = line.strip_prefix(r"\bibcite") {
-                let (id, rest) = group(rest)?;
-                let (number, rest) = group(rest)?;
-                validate_number(number)?;
-                if !rest.trim().is_empty()
-                    || labels.citations.insert(id.into(), number.into()).is_some()
-                {
-                    return Err(unsupported(format!("invalid or duplicate citation '{id}'")));
-                }
+                labels.insert_citation(rest)?;
             } else if line.starts_with(r"\@input") {
                 return Err(unsupported("multi-file auxiliary data is not supported"));
             }
         }
         Ok(labels)
+    }
+
+    fn insert_reference(&mut self, rest: &str) -> Result<(), Error> {
+        let (id, rest) = group(rest)?;
+        let (fields, rest) = group(rest)?;
+        if !rest.trim().is_empty() {
+            return Err(unsupported("trailing label data"));
+        }
+        let label = Label::parse(id, fields)?;
+        if self.references.insert(id.into(), label).is_some() {
+            return Err(unsupported(format!("duplicate TeX label '{id}'")));
+        }
+        Ok(())
+    }
+
+    fn insert_citation(&mut self, rest: &str) -> Result<(), Error> {
+        let (id, rest) = group(rest)?;
+        let (number, rest) = group(rest)?;
+        validate_number(number)?;
+        if !rest.trim().is_empty() || self.citations.insert(id.into(), number.into()).is_some() {
+            return Err(unsupported(format!("invalid or duplicate citation '{id}'")));
+        }
+        Ok(())
     }
 
     pub(crate) fn reference(&self, id: &str) -> Result<&Label, Error> {
@@ -89,6 +68,36 @@ impl Labels {
             .get(id)
             .map(String::as_str)
             .ok_or_else(|| unsupported(format!("no compiled citation for '{id}'")))
+    }
+}
+
+impl Label {
+    fn parse(id: &str, fields: &str) -> Result<Self, Error> {
+        let (number, fields) = group(fields)?;
+        let (_, fields) = group(fields)?; // printed page
+        let (_, fields) = group(fields)?; // title
+        let (destination, _) = group(fields)?; // hyperref target
+        validate_number(number)?;
+        let kind = destination.split('.').next().unwrap_or_default();
+        if ![
+            "chapter",
+            "section",
+            "subsection",
+            "subsubsection",
+            "equation",
+            "table",
+            "figure",
+        ]
+        .contains(&kind)
+        {
+            return Err(unsupported(format!(
+                "label '{id}' has unsupported target kind '{kind}'"
+            )));
+        }
+        Ok(Self {
+            number: number.into(),
+            kind: kind.into(),
+        })
     }
 }
 
