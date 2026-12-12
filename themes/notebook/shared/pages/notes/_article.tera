@@ -1,11 +1,13 @@
 {% extends "_notebook.tera" %}
 {% import "macros/tag.tera" as tags %}
+{% import "macros/editorial_image.tera" as previews %}
+{% import "macros/publication-metadata.tera" as metadata %}
 {# Shared reading layout. Project overrides use publications/document.tera;
    introductions and contents lists are authored in the Org document. #}
 {% block page_styles %}
   {{ super() }}
-  <script src="{{config_site_url}}/static/js/study.js?v=7" defer></script>
-  <script src="{{config_site_url}}/static/js/article-actions.js?v=1" defer></script>
+  <script src="{{config_site_url}}/static/js/study.js?v=8" defer></script>
+  <script src="{{config_site_url}}/static/js/article-actions.js?v=2" defer></script>
   <link rel="stylesheet" href="{{config_site_url}}/assets/css/article.css">
   {% if page_comments %}
   <link rel="stylesheet" href="{{config_site_url}}/assets/css/comments.css">
@@ -15,19 +17,15 @@
 {% block content %}
 <article class="study-page">
   <header class="study-opening">
+    <p class="study-context"><a href="{{config_site_url}}{{ notebook_index_path | default(value='/notes.html') }}"><span aria-hidden="true">←</span>The notebook</a></p>
     <div class="study-heading">
       <div class="study-title">
-        <p class="study-context"><a href="{{config_site_url}}{{ notebook_index_path | default(value='/notes.html') }}">The notebook</a>{% block article_subject %}{% endblock article_subject %}</p>
         <h1>{% block article_title %}{{page_title}}{% endblock article_title %}</h1>
-        <div class="study-metadata">
-          <dl class="study-dates">
-            {% if page_published %}<div><dt>Published</dt><dd><time datetime="{{page_published}}">{{page_published | date(format="%d %b %Y")}}</time></dd></div>{% endif %}
-            {% if page_modified and page_modified != page_published %}<div><dt>Updated</dt><dd><time datetime="{{page_modified}}">{{page_modified | date(format="%d %b %Y")}}</time></dd></div>{% endif %}
-          </dl>
-          {% if page_tags | length > 0 %}<nav class="study-topics" aria-label="Article topics">{% for tag in page_tags %}{% if tag.target %}{{ tags::tag(label=tag.name, target=tag.target) }}{% else %}<span>{{ tag.name }}</span>{% endif %}{% endfor %}</nav>{% endif %}
-        </div>
+        {% if page_tags | length > 0 %}<nav class="study-topics" aria-label="Article topics">{% for tag in page_tags %}{% if tag.target %}{{ tags::tag(label=tag.name, target=tag.target) }}{% else %}<span>{{ tag.name }}</span>{% endif %}{% endfor %}</nav>{% endif %}
       </div>
-      <div class="study-introduction">{% block article_sharing %}{% include "partials/article-sharing.tera" %}{% endblock article_sharing %}</div>
+      <div class="study-metadata">{{ metadata::line(date=page_published, minutes=page_reading_minutes, format=page_format_label, updated=page_modified) }}</div>
+      {% if page_preview %}<figure class="study-illustration">{{ previews::image(preview=page_preview, lazy=false) }}</figure>{% endif %}
+      {% block article_sharing %}{% include "partials/article-sharing.tera" %}{% endblock article_sharing %}
     </div>
   </header>
   <div class="study-layout">

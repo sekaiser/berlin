@@ -59,7 +59,15 @@
   --caption-font: italic .95rem/1.65 var(--font-reading);
   --figure-gap: 42px;
   --notebook-width: 1280px;
-  --notebook-gutter: 48px;
+  --notebook-gutter: clamp(1.125rem, 4vw, 4rem);
+  --space-1: .25rem;
+  --space-2: .5rem;
+  --space-3: .75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+  --space-8: 4rem;
 }
 
 @media (max-width: 600px) {

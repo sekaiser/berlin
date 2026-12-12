@@ -7,7 +7,6 @@
   <link rel="stylesheet" href="{{config_site_url}}/assets/css/vendor.css" media="screen">
   <link rel="stylesheet" href="{{config_site_url}}/assets/css/notebook.css">
   {% block page_styles %}{% endblock page_styles %}
-  <link rel="stylesheet" href="{{config_site_url}}/assets/css/plain.css">
   <link rel="stylesheet" href="{{config_site_url}}/assets/css/project.css">
   <script src="{{config_site_url}}/static/js/main.js" defer></script>
 
@@ -15,7 +14,7 @@
   {% include "partials/page-metadata.tera" %}
   {% endblock head %}
 </head>
-<body class="theme-plain">
+<body>
   <a class="skip-link" href="#main">Skip to content</a>
   <div id="root" class="site-shell">
         {% block navbar %}

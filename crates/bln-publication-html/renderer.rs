@@ -97,7 +97,39 @@ struct SourceView<'a> {
     published: Option<&'a berlin_document::PublicationDate>,
     added: Option<&'a berlin_document::PublicationDate>,
     tags: &'a [String],
-    preview: Option<ResourcePreview>,
+    preview: Option<PreviewView>,
+    reading_minutes: Option<usize>,
+    format_label: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PreviewView {
+    url: String,
+    alt: String,
+    width: Option<std::num::NonZeroU32>,
+    height: Option<std::num::NonZeroU32>,
+}
+
+impl PreviewView {
+    fn local(url: url::Url, preview: &berlin_document::Preview) -> Self {
+        Self {
+            url: url.into(),
+            alt: preview.alt.clone(),
+            width: Some(preview.width),
+            height: Some(preview.height),
+        }
+    }
+}
+
+impl From<&ResourcePreview> for PreviewView {
+    fn from(preview: &ResourcePreview) -> Self {
+        Self {
+            url: preview.url.clone(),
+            alt: preview.alt.clone(),
+            width: None,
+            height: None,
+        }
+    }
 }
 
 /// Compiled once from an immutable effective snapshot. Each root clones this
@@ -1035,12 +1067,17 @@ impl Session<'_> {
             .or_else(|| entry.original_url())
             .ok_or_else(|| error(Code::UnsafeUrl, "missing original resource URL"))?;
         let (kind_class, kind_label) = resource_kind(descriptor.kind.as_str());
-        let (publisher, preview) = match entry.handle() {
+        let (publisher, preview, reading_minutes) = match entry.handle() {
             ResourceHandle::External(record) => (
                 record.resource.publisher.as_deref(),
-                record.resource.preview.clone(),
+                record.resource.preview.as_ref().map(PreviewView::from),
+                None,
             ),
-            ResourceHandle::Local(local) => (None, self.local_preview(local)?),
+            ResourceHandle::Local(local) => (
+                None,
+                self.local_preview(local)?,
+                crate::reading::reading_minutes(local.document(), descriptor.kind.as_str())?,
+            ),
         };
         let view = SourceView {
             id: &descriptor.id,
@@ -1057,11 +1094,13 @@ impl Session<'_> {
             added: descriptor.added.as_ref(),
             tags: &descriptor.topics,
             preview,
+            reading_minutes,
+            format_label: format_label(descriptor.kind.as_str()),
         };
         serde_json::to_value(view).map_err(|e| error(Code::InvalidProperty, e.to_string()))
     }
 
-    fn local_preview(&self, local: &CatalogEntry) -> Result<Option<ResourcePreview>> {
+    fn local_preview(&self, local: &CatalogEntry) -> Result<Option<PreviewView>> {
         local
             .document()
             .metadata
@@ -1080,10 +1119,8 @@ impl Session<'_> {
                     .as_ref()
                     .map(mount_url)
                     .transpose()?;
-                Ok(ResourcePreview {
-                    url: resolve_source_url(&preview.source, original, mount.as_ref())?.to_string(),
-                    alt: preview.alt.clone(),
-                })
+                let url = resolve_source_url(&preview.source, original, mount.as_ref())?;
+                Ok(PreviewView::local(url, preview))
             })
             .transpose()
     }
@@ -1105,6 +1142,21 @@ fn resource_kind(kind: &str) -> (&'static str, &'static str) {
         .iter()
         .find_map(|&(key, class, label)| (key == kind).then_some((class, label)))
         .unwrap_or(("custom", "Resource"))
+}
+
+fn format_label(kind: &str) -> Option<String> {
+    let kind = kind.strip_prefix("custom:").unwrap_or(kind);
+    if kind == "article" {
+        return None;
+    }
+    let (_, label) = resource_kind(kind);
+    if label != "Resource" {
+        return Some(label.into());
+    }
+    let label = kind.replace(['_', '-'], " ");
+    let mut chars = label.chars();
+    let first = chars.next()?;
+    Some(first.to_uppercase().chain(chars).collect())
 }
 
 struct Presenter<'a> {

@@ -2,11 +2,10 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const {spawnSync} = require('node:child_process');
 const {buildSpecimen} = require('./specimen.cjs');
 
 test('code and worked-example presentation stays in component files', () => {
-  for (const name of ['study', 'environment']) {
+  for (const name of ['study']) {
     const css = fs.readFileSync(path.join(__dirname, `../shared/styles/layouts/${name}.css`), 'utf8')
       // A layout may space ordinary figures while excluding code figures.
       .replaceAll('figure:not(.code-listing)', 'figure');
@@ -15,7 +14,7 @@ test('code and worked-example presentation stays in component files', () => {
 });
 
 test('entry presentation belongs to its component, not the overview layout', () => {
-  const css = fs.readFileSync(path.join(__dirname, '../shared/styles/entries/overview.css'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '../shared/styles/entries/notebook.css'), 'utf8');
   assert.match(css, /@import "\.\.\/components\/entry\.css"/);
   assert.doesNotMatch(css, /\.(?:journal-entry|journal-excerpt|journal-date)/);
 });
@@ -78,7 +77,7 @@ test('stress specimens publish long and untagged entries through the real pipeli
       title: entry.match(/<h[234]>([\s\S]*?)<\/h[234]>/)[1],
       date: entry.match(/<time datetime="([^"]+)">([^<]+)<\/time>/).slice(1),
     });
-    assert.doesNotMatch(read('notes.html'), /journal-entry--preview-right/, 'Default previews remain on the left');
+    assert.match(read('notes.html'), /journal-entry--illustrated/);
     assert.equal(entries(home).length, 5);
     assert.deepEqual(entries(home).map(details), entries(read('notes.html')).map(details));
     for (const page of ['notes.html', 'tags/design.html', 'notes/component-specimens.html']) {
@@ -99,26 +98,26 @@ test('empty specimens publish useful collection pages without invented entries',
   } finally {project.dispose();}
 });
 
-test('a project entry-layout policy follows its article across collection pages', () => {
+test('illustrated specimens share one row and one reading duration across routes', () => {
   const project = buildSpecimen('stress');
   try {
-    const macros = path.join(project.root, 'pages/macros');
-    fs.mkdirSync(macros, {recursive:true});
-    fs.writeFileSync(path.join(macros, 'notebook_entry_layout.tera'),
-      '{% macro preview_side(target) %}{% if target == "/notes/illustrated-entry.html" %}right{% else %}left{% endif %}{% endmacro preview_side %}');
-    const binary = process.env.BERLIN_TEST_BINARY || path.resolve(__dirname, '../../../target/debug/bln');
-    const result = spawnSync(binary, ['build', '--pipeline', 'site'], {
-      env:{...process.env, BERLIN_DIR:project.root}, encoding:'utf8',
-    });
-    assert.equal(result.status, 0, result.error?.message || result.stderr);
+    let source;
+    let minutes;
     for (const route of ['index.html', 'notes.html', 'tags/design.html']) {
       const html = fs.readFileSync(path.join(project.output, route), 'utf8');
-      const entries = [...html.matchAll(/<article class="([^"]*\bjournal-entry\b[^"]*)"[^>]*>([\s\S]*?)<\/article>/g)];
-      const illustrated = entries.find(entry => entry[2].includes('Reading a small plot'));
-      assert.ok(illustrated, route);
-      assert.ok(illustrated[1].includes('journal-entry--preview-right'), route);
-      assert.ok(illustrated[2].indexOf('journal-entry-copy') < illustrated[2].indexOf('journal-entry-visual'), route);
-      assert.equal(entries.filter(entry => entry[1].includes('journal-entry--preview-right')).length, 1);
+      const entries = [...html.matchAll(/<article class="journal-entry journal-entry--illustrated"[^>]*>([\s\S]*?)<\/article>/g)];
+      const row = entries.find(entry => entry[1].includes('Reading a small plot'))?.[1];
+      assert.ok(row, route);
+      assert.ok(row.indexOf('journal-entry-copy') < row.indexOf('journal-entry-visual'), route);
+      const artwork = row.match(/<img src="([^"]+)"/)[1];
+      const estimate = row.match(/aria-label="Estimated reading time: ([^"]+)"/)[1];
+      source ??= artwork;
+      minutes ??= estimate;
+      assert.equal(artwork, source);
+      assert.equal(estimate, minutes);
     }
+    const article = fs.readFileSync(path.join(project.output, 'notes/illustrated-entry.html'), 'utf8');
+    assert.ok(article.includes(source));
+    assert.ok(article.includes(`aria-label="Estimated reading time: ${minutes}"`));
   } finally {project.dispose();}
 });

@@ -12,15 +12,13 @@ function setup({ wide = false, hasAbstract = true, hasToc = true, hasOtherConten
   const toc = { name: "toc" };
   let removed = false;
   const frontmatter = {
-    get textContent() { return hasOtherContent ? "Keep this source note" : ""; },
+    get textContent() { return hasAbstract || hasOtherContent ? "Keep this source prose" : ""; },
     remove() { removed = true; },
   };
-  const introduction = { prepend(node) { moved.push(node); } };
   const navigation = { append(node) { moved.push(node); }, querySelectorAll: () => [] };
   const contents = { hidden: true, open: false, querySelector: () => navigation };
   const elements = {
     ".frontmatter > .abstract": hasAbstract ? abstract : null,
-    ".study-introduction": introduction,
     ".frontmatter .toc": hasToc ? toc : null,
     ".study-contents": contents,
     ".frontmatter": frontmatter,
@@ -39,12 +37,12 @@ function setup({ wide = false, hasAbstract = true, hasToc = true, hasOtherConten
     resize(value) { media.matches = value; resize(); } };
 }
 
-test("composition moves the original source elements instead of copying prose", () => {
+test("composition moves the original contents and leaves the abstract in the prose", () => {
   const result = setup({ wide: true });
-  assert.deepEqual(result.moved, [result.abstract, result.toc]);
+  assert.deepEqual(result.moved, [result.toc]);
   assert.equal(result.contents.hidden, false);
   assert.equal(result.contents.open, true);
-  assert.equal(result.removed, true);
+  assert.equal(result.removed, false);
 });
 
 test("mobile contents start collapsed and respond to layout changes", () => {

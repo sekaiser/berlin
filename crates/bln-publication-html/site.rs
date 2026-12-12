@@ -520,6 +520,12 @@ fn insert_document_context(
     context.insert("title", &entry.descriptor().title);
     context.insert("page_description", &entry.descriptor().description);
     context.insert("page_kind", &doc.kind);
+    let kind = entry.descriptor().kind.as_str();
+    context.insert("page_format_label", &format_label(kind));
+    context.insert(
+        "page_reading_minutes",
+        &crate::reading::reading_minutes(doc, kind)?,
+    );
     context.insert("page_author", &doc.metadata.authors);
     context.insert("page_published", &doc.metadata.published);
     context.insert("page_modified", &doc.metadata.modified);
@@ -603,17 +609,15 @@ impl DocumentAddresses {
         resolve_source_url(value, &self.original, Some(&self.source_mount))
     }
 
-    fn preview(&self, doc: &Document) -> Result<Option<Value>> {
+    fn preview(&self, doc: &Document) -> Result<Option<PreviewView>> {
         doc.metadata
             .preview
             .as_ref()
             .map(|preview| {
-                Ok(json!({
-                    "url": self.resolve_url(&preview.source)?.as_str(),
-                    "alt": preview.alt,
-                    "width": preview.width,
-                    "height": preview.height,
-                }))
+                Ok(PreviewView::local(
+                    self.resolve_url(&preview.source)?,
+                    preview,
+                ))
             })
             .transpose()
     }

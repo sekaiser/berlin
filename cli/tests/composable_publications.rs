@@ -317,14 +317,15 @@ fn p09_preview_selects_the_output_and_watches_overrides_without_output_loops() {
     );
     let override_dir = root.join("pages/components/berlin");
     fs::create_dir_all(&override_dir).unwrap();
+    let path = override_dir.join("featured_work.v1.tera");
     let original =
         repository().join("themes/notebook/shared/pages/components/berlin/featured_work.v1.tera");
-    let path = override_dir.join("featured_work.v1.tera");
     fs::write(
         &path,
-        fs::read_to_string(&original)
-            .unwrap()
-            .replace("<article ", "<p>override-created</p><article "),
+        format!(
+            "{}<p>override-created</p>",
+            fs::read_to_string(original).unwrap()
+        ),
     )
     .unwrap();
     wait("override-created");

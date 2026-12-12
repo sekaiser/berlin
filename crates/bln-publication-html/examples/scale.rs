@@ -16,7 +16,10 @@ fn templates() -> BTreeMap<String, String> {
     );
     for extra in [
         "partials/engineering-desk.tera",
-        "macros/notebook_entry_layout.tera",
+        "macros/notebook_entry.tera",
+        "macros/editorial_image.tera",
+        "macros/publication-metadata.tera",
+        "macros/tag.tera",
     ] {
         files.insert(
             extra.into(),
@@ -135,7 +138,9 @@ fn measure(label: &str, sources: usize, repeats: usize, depth: usize) {
     let registry = ComponentRegistry::builtins();
     let assembly = PublicationAssembly::resolve(&spec, catalog, &registry).unwrap();
     let assembled = started.elapsed();
-    let renderer = PublicationHtmlRenderer::new(templates(), HtmlBindings::builtins()).unwrap();
+    let templates = templates();
+    let template_count = templates.len();
+    let renderer = PublicationHtmlRenderer::new(templates, HtmlBindings::builtins()).unwrap();
     let rendered = renderer
         .render(
             &assembly,
@@ -148,7 +153,7 @@ fn measure(label: &str, sources: usize, repeats: usize, depth: usize) {
         .unwrap();
     assert_eq!(rendered.metrics.template_snapshots_parsed, 1);
     assert_eq!(rendered.metrics.environments_prepared, 1);
-    assert_eq!(rendered.metrics.templates_parsed, 10);
+    assert_eq!(rendered.metrics.templates_parsed, template_count);
     assert_eq!(
         rendered.metrics.components_rendered,
         assembly.placements().len()

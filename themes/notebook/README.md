@@ -111,7 +111,7 @@ Customize the project-owned masthead, footer, homepage, About page, metadata and
 `notes/[slug].tera`. The latter extends the shared article layout and supplies
 optional title, observation and continuation blocks. The `notebook_summary` and
 `notebook_connection` macros are empty extension points by default.
-`notebook_preview` renders optional article metadata (`source`, `alt`, `width`,
+`editorial_image` renders optional article metadata (`source`, `alt`, `width`,
 `height`); it does not select artwork by article title or route. Entries without
 previews remain text-led. Site-root image URLs are rebased to the configured site
 URL, including repository-hosted sites. Article templates also receive
@@ -119,16 +119,13 @@ URL, including repository-hosted sites. Article templates also receive
 `partials/sharing-image.tera` uses authored raster previews for sharing metadata;
 a project metadata template can set `sharing_image`, `sharing_image_type`,
 `sharing_image_width`, `sharing_image_height` and `sharing_image_alt` before
-including it to supply a fallback. SVG previews stay in the website's cards.
+including it to supply a fallback. SVG previews appear in article rows and headers.
 See [Org preview authoring](../../docs/emacs-authoring.md#article-previews).
 
-The `notebook_entry::entry` macro accepts `preview_side="right"` for a trailing
-preview. Its default, `"auto"`, uses `notebook_entry_layout::preview_side(target)`;
-the theme returns `left`. Override that small macro in project templates to
-choose placement consistently across home, Notes and tag collections, rather
-than repeating per-page decisions. Explicit `left` or `right` arguments take
-precedence. Placement is a presentation choice, not document metadata. On phones,
-a trailing preview follows the text; source and keyboard order match the layout.
+`notebook_entry::entry` places the title, summary, tags and metadata in that
+order. Optional artwork sits to the right and follows the text on phones.
+The same native title link extends over the row and preserves separate tag
+links and text selection.
 
 ## Foundations
 
@@ -136,13 +133,14 @@ The authoritative common palette is `shared/styles/tokens.css`:
 
 | Role | Token | Value |
 | --- | --- | --- |
-| Reading surface | `--surface` | `#fcf9f0` |
-| Surroundings | `--surroundings` | `#dfe7df` |
+| Paper | `--paper` | `#faf7ef` |
+| Technical component surface | `--surface` | `#fcf9f0` |
 | Main ink | `--ink` | `#273b32` |
 | Secondary ink | `--muted` | `#5d695a` |
 | Terracotta accent | `--accent` | `#94492f` |
 | Quiet rule | `--rule` | `#d7dccd` |
-| Strong rule | `--rule-strong` | `#9fae98` |
+| Major rule | `--ink` | `#273b32` |
+| Secondary rule | `--rule-strong` | `#9fae98` |
 | Accent rule | `--accent-rule` | `#b6815d` |
 
 The tag palette lives in `shared/styles/components/tag-palette.css`: 64 fixed
@@ -166,9 +164,8 @@ The same file defines the display, reading, interface and monospace font stacks,
 metadata, control, code and caption typography, outer width and base gutter.
 Responsive layouts override the gutter at their established breakpoints, not the palette.
 
-Article prose and introductions fill the available reading column; the contents
-margin occupies its own grid track on desktop. Projects can set `--reading-width`
-on `.study-page` to opt into a narrower measure. Export an explicit contents block
+Article text has its own reading measure. The contents margin occupies a
+separate grid track on desktop, with width available for technical figures. Export an explicit contents block
 inside the Org `frontmatter` block with `#+toc: headlines 2` for two heading levels;
 the article script places it in the desktop margin and a mobile disclosure.
 Without JavaScript, it remains in its original position in the document.
@@ -183,13 +180,13 @@ retain a 42px fallback for print, where the screen-only tokens are not loaded.
 | Entry point | Responsibility |
 | --- | --- |
 | `vendor.css` | Shared Normalize.css and GitHub Light foundation, loaded first (screen only) |
-| `notebook.css` | Palette, typography, code, tags, shared reading layout and environment |
+| `notebook.css` | Palette, typography, code, tags, shared reading layout and article rows |
 | `overview.css` | Homepage and collection compositions |
 | `article.css` | Article utility row and backlinks |
 | `reading.css` | Reading-list controls |
 | `search.css` | Search controls and results |
 | `comments.css` | Optional article discussion controls |
-| `plain.css` | Optional landscape-free layout; retains the homepage desk |
+| `plain.css` | Compatibility entry for installed templates |
 | `project.css` | Personal overrides, loaded last |
 | `giscus.css` | Standalone discussion iframe theme, never loaded by the main page |
 
@@ -243,41 +240,13 @@ Use component markup rather than styling a generic element to resemble a control
 Keep actions functional; disabled controls should explain why they are unavailable.
 Reduced-motion and print rules remain part of the shared styles.
 
-### Featured entries: select without reordering
+### Article rows
 
-`macros/notebook_entry.tera` accepts `featured=true`. This adds the
-`journal-entry--featured` modifier and a small “Selected note” label to the same
-entry, using a larger regular-weight serif title and more room for its preview.
-It remains on the existing ivory surface. Entries without a preview stay text-led;
-the component supplies neither a substitute image nor a placeholder.
-
-Selection belongs to the template placing the entry, not to the document's
-publication date or kind. For example, in a project-owned homepage:
-
-```tera
-{% import "macros/notebook_entry.tera" as notes %}
-{% for a in articles %}
-  {% set selected = a.target == "/notes/a-note.html" %}
-  {{ notes::entry(title=a.title, description=a.description, date=a.date,
-      target=a.target, topics=a.tags, kind=a.kind, preview=a.preview,
-      featured=selected) }}
-{% endfor %}
-```
-
-Replace the example route with an actual published permalink. This does not sort,
-pin, duplicate, or fetch an entry outside the collection passed to the template.
-If the selected note is absent, no featured entry is rendered. Other placements,
-including Notes and tag pages, stay compact unless they explicitly opt in.
-The default theme does not automatically designate any entry as selected. Prefer
-one selected note per collection; the stress fixture deliberately includes both
-an illustrated and a text-only variant for testing.
-
-Both variants preserve the title, description, publication metadata, kind, tags,
-preview alt text, and native link destinations. Keep `heading_level=2` when entries
-sit directly below a page heading; the default is level 3 for a titled section.
-The preview precedes the text in DOM and visual order, stacking above it on phones.
-Images retain their aspect ratio and are never cropped. No additional control,
-animation, or JavaScript is involved.
+Notebook lists call `macros/notebook_entry.tera`. Use `heading_level=2` for entries
+directly below the page heading. Sections can use the default level 3. Use the
+renderer-provided `reading_minutes` and `format_label`; both are shared with the
+article header's publication metadata. Article rows with no preview use the
+full row width. Illustrations retain their intrinsic aspect ratio.
 
 ### Traversals: explain a sequence
 
@@ -476,8 +445,8 @@ does not add bookmarks, audio playback, tracking scripts or platform SDKs.
 
 ### CSS ownership
 
-`shared/styles/components/entry.css`, imported by `entries/overview.css`, owns
-compact and selected collection entries, including metadata, excerpts, previews,
+`shared/styles/components/entry.css`, imported by `entries/notebook.css`, owns
+article entries, including metadata, excerpts, previews,
 responsive sizing and print treatment. The overview stylesheet owns the surrounding
 page composition, not the internals of an entry.
 
@@ -494,37 +463,18 @@ light/forest variants and source disclosure surfaces. `components/comparison.css
 owns paired specimens and their stacking behavior. `components/diagram.css` owns
 opt-in diagram plates; the graphic contents remain untouched. `components/observation.css`
 owns in-flow observations and the existing template margin-note treatment. The layout files own the reading
-column, navigation margin, and illustrated environment, not these components'
-internal presentation. An ownership regression test protects that boundary.
+column and navigation margin. Each technical component owns its internal presentation. An ownership regression test protects that boundary.
 
-## Illustration slots
+## Editorial illustrations
 
-The starter intentionally uses the `theme-plain` body class and `plain.css`.
-It does **not** contain the author's paintings, photographs, identity, summaries,
-or article-specific diagrams. No generic artwork is presented as a replacement.
+The theme uses a continuous paper surface. Declare an optional preview in the
+article metadata for the corresponding title and its listings. Keep technical
+figures in the article body at their original fidelity.
 
-To use the illustrated compositions, remove the `theme-plain` class and the
-`plain.css` link in the project-owned `_base.tera`. Define these CSS properties
-in `styles/entries/project.css` with appropriately licensed image-only assets:
-
-```css
-:root {
-  --art-article-small: url("../../static/pics/article-small.webp");
-  --art-article-wide: url("../../static/pics/article-wide.webp");
-  --art-collection-wide: url("../../static/pics/collection.webp");
-  --art-collection-small: url("../../static/pics/collection-small.webp");
-}
-```
-
-The existing scene geometry expects article art around 3:2 and collection art
-around 16:9. Composition matters as much as ratio: inspect crops at desktop and
-tablet widths. Mobile rules suppress the background environment. A homepage
-foreground illustration is a separate editorial choice in `index.tera`.
 The default homepage uses `partials/engineering-desk.tera`, backed by the shared
-desk PNG and responsive WebP assets in `shared/static/pics/study/`. Personal
-homepages can include that same partial while retaining their own copy and
-caption. Public asset URLs remain under `/static/pics/study/`; projects need
-no local copies. The image provenance is documented alongside the theme assets.
+desk PNG and responsive WebPs in `shared/static/pics/study/`. Personal homepages
+can include that partial with their own copy and caption. Public asset URLs
+remain under `/static/pics/study/`. The asset directory records image provenance.
 
 ## Design maintenance
 

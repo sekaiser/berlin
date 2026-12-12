@@ -1,7 +1,15 @@
-{% import "macros/notebook_entry_layout.tera" as entry_layout %}
-{% set preview_side = entry_layout::preview_side(target=props.resource.url | replace(from=config_site_url,to="")) | trim %}
-<article class="publication-resource{% if props.resource.origin == 'local' %} journal-entry{% if preview_side == 'right' %} journal-entry--preview-right{% endif %}{% endif %} publication-resource--{{ props.resource.kind_class }}{% if props.presentation == "compact" %} publication-resource--compact{% endif %}" id="{{ view.anchor }}">
-  {% if props.resource.preview and preview_side != "right" %}<a class="journal-entry-visual" href="{{ props.resource.url }}"><img class="publication-resource-preview" src="{{ props.resource.preview.url }}" alt="{{ props.resource.preview.alt }}" loading="lazy"></a>{% endif %}
+{% import "macros/notebook_entry.tera" as notes %}
+{% set level = view.heading_level %}
+{% if props.resource.origin == "local" %}
+{{ notes::entry(
+  title=props.resource.title, target=props.resource.url, description=props.resource.description, date=props.resource.published,
+  topics=props.resource.tags, preview=props.resource.preview, format=props.resource.format_label,
+  minutes=props.resource.reading_minutes, heading_level=level, anchor=view.anchor
+) }}
+{% if slots.body %}{{ render_slot(owner=view.id, name="body") }}{% endif %}
+{% else %}
+<article class="publication-resource publication-resource--{{ props.resource.kind_class }}{% if props.presentation == "compact" %} publication-resource--compact{% endif %}" id="{{ view.anchor }}">
+  {% if props.resource.preview %}<a class="journal-entry-visual" href="{{ props.resource.url }}"><img class="publication-resource-preview" src="{{ props.resource.preview.url }}" alt="{{ props.resource.preview.alt }}" loading="lazy"></a>{% endif %}
   <div class="journal-entry-copy">
   <p class="publication-resource-kind">{{ props.resource.kind_label }}</p>
   <h{{ view.heading_level }}><a href="{{ props.resource.url }}">{{ props.resource.title }}</a></h{{ view.heading_level }}>
@@ -12,5 +20,5 @@
   {% if props.annotation %}<div class="publication-annotation">{% for paragraph in props.annotation_paragraphs %}<p>{{ paragraph }}</p>{% endfor %}</div>{% endif %}
   {% if slots.body %}{{ render_slot(owner=view.id, name="body") }}{% endif %}
   </div>
-  {% if props.resource.preview and preview_side == "right" %}<a class="journal-entry-visual" href="{{ props.resource.url }}"><img class="publication-resource-preview" src="{{ props.resource.preview.url }}" alt="{{ props.resource.preview.alt }}" loading="lazy"></a>{% endif %}
 </article>
+{% endif %}

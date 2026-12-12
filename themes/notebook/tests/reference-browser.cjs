@@ -24,10 +24,11 @@ async function inspectReference(page, screenshot, width, javaScriptEnabled) {
   assert.deepEqual(await contents.locator('a').evaluateAll(nodes => nodes.map(el => el.getAttribute('href'))), headings);
   const proseWidth = await page.locator('.study-prose').evaluate(el => {
     const column = el.getBoundingClientRect();
-    const paragraph = el.querySelector(':scope > p').getBoundingClientRect();
-    return {column:column.width, paragraph:paragraph.width};
+    const paragraph = el.querySelector(':scope > p');
+    const measure = Number.parseFloat(getComputedStyle(paragraph).maxWidth);
+    return {available: Math.min(column.width, measure), paragraph: paragraph.getBoundingClientRect().width};
   });
-  assert.ok(Math.abs(proseWidth.column - proseWidth.paragraph) < 1, 'Prose must use the full reading column');
+  assert.ok(Math.abs(proseWidth.available - proseWidth.paragraph) < 1, 'Prose fits the reading measure and available width');
   await page.locator('#choose').evaluate(el => scrollTo(0, el.getBoundingClientRect().top + scrollY - 32));
   await screenshot('component-reference');
   const link = contents.getByRole('link', {name:'Authored observations', exact:true});
@@ -38,7 +39,7 @@ async function inspectReference(page, screenshot, width, javaScriptEnabled) {
     const top = el.getBoundingClientRect().top;
     return top >= 0 && top < innerHeight;
   }));
-  if (javaScriptEnabled && width < 1200) {
+  if (javaScriptEnabled && width < 980) {
     // Restore the normal collapsed mobile margin after checking its navigation.
     await contents.evaluate(el => {el.open = false;});
   }

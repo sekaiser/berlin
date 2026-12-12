@@ -6,7 +6,7 @@
 @import "../content.css" screen;
 @import "../components/tags.css" screen;
 @import "../layouts/study.css";
-@import "../layouts/environment.css";
+@import "../components/entry.css";
 @import "../components/traversal.css";
 @import "../components/result.css";
 @import "../components/comparison.css";

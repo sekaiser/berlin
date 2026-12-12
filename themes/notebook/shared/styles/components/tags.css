@@ -1,7 +1,62 @@
 @import "./tag-palette.css";
-/* The clipped paper is behind the link, so keyboard focus is never clipped. */
-.paper-tag { --tag-paper: var(--moss); --tag-ink: var(--moss-ink); --tag-edge: var(--moss-edge); position: relative; isolation: isolate; display: inline-flex; align-items: center; min-height: 30px; max-width: 100%; padding: 5px 12px 5px 23px; color: var(--tag-ink); font: 600 .75rem/1.6 var(--font-interface); text-decoration: none; overflow-wrap: anywhere; transition: transform .15s ease; }
-.paper-tag::before { content: ""; position: absolute; inset: 0; z-index: -1; background: var(--tag-paper); border: 1px solid var(--tag-edge); clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%); }
-.paper-tag::after { content: ""; position: absolute; left: 8px; top: calc(50% - 2.5px); width: 5px; height: 5px; border: 1px solid var(--tag-edge); border-radius: 50%; background: var(--paper); }
-.paper-tag:hover { color: var(--tag-ink); transform: translateY(-2px); text-decoration: underline; }
+
+.paper-tag {
+  --tag-paper: var(--moss);
+  --tag-ink: var(--moss-ink);
+  --tag-edge: var(--moss-edge);
+  --tag-face-inset: 0px;
+  --tag-cut: 6px;
+  --tag-corners:
+    var(--tag-cut) 0, calc(100% - var(--tag-cut)) 0,
+    100% var(--tag-cut), 100% calc(100% - var(--tag-cut)),
+    calc(100% - var(--tag-cut)) 100%, var(--tag-cut) 100%,
+    0 calc(100% - var(--tag-cut)), 0 var(--tag-cut);
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  max-width: 100%;
+  padding: 5px 12px 5px 23px;
+  color: var(--tag-ink);
+  font: 400 .875rem/1.25 var(--font-reading);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+/* The face and its outline clip independently of the link and its focus ring. */
+.paper-tag::before, .paper-tag::after {
+  content: "";
+  position: absolute;
+  inset: var(--tag-face-inset) 0;
+  z-index: -1;
+  pointer-events: none;
+}
+.paper-tag::before {
+  background: var(--tag-paper);
+  clip-path: polygon(var(--tag-corners));
+}
+.paper-tag::after {
+  --inner-cut: calc(var(--tag-cut) + .4px);
+  background: var(--tag-edge);
+  /* The second loop cuts out the centre, including on transparent filters. */
+  clip-path: polygon(evenodd,
+    var(--tag-corners), var(--tag-cut) 0,
+    var(--inner-cut) 1px, calc(100% - var(--inner-cut)) 1px,
+    calc(100% - 1px) var(--inner-cut), calc(100% - 1px) calc(100% - var(--inner-cut)),
+    calc(100% - var(--inner-cut)) calc(100% - 1px), var(--inner-cut) calc(100% - 1px),
+    1px calc(100% - var(--inner-cut)), 1px var(--inner-cut), var(--inner-cut) 1px);
+}
+.paper-tag > span:first-child::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 9px;
+  inset-block-start: calc(50% - 3.5px);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tag-edge);
+  pointer-events: none;
+}
+.paper-tag:is(a, button):hover { color: var(--tag-ink); text-decoration: underline; }
 .paper-tag:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }

@@ -11,8 +11,20 @@ fn templates() -> BTreeMap<String, String> {
             include_str!("../../../themes/notebook/shared/pages/partials/engineering-desk.tera"),
         ),
         (
-            "macros/notebook_entry_layout.tera",
-            include_str!("../../../themes/notebook/shared/pages/macros/notebook_entry_layout.tera"),
+            "macros/notebook_entry.tera",
+            include_str!("../../../themes/notebook/shared/pages/macros/notebook_entry.tera"),
+        ),
+        (
+            "macros/editorial_image.tera",
+            include_str!("../../../themes/notebook/shared/pages/macros/editorial_image.tera"),
+        ),
+        (
+            "macros/publication-metadata.tera",
+            include_str!("../../../themes/notebook/shared/pages/macros/publication-metadata.tera"),
+        ),
+        (
+            "macros/tag.tera",
+            include_str!("../../../themes/notebook/shared/pages/macros/tag.tera"),
         ),
         (
             "publications/page.tera",

@@ -10,7 +10,10 @@ fn templates() -> BTreeMap<String, String> {
     let mut templates = BTreeMap::new();
     for name in [
         "partials/engineering-desk.tera",
-        "macros/notebook_entry_layout.tera",
+        "macros/notebook_entry.tera",
+        "macros/editorial_image.tera",
+        "macros/publication-metadata.tera",
+        "macros/tag.tera",
         "publications/page.tera",
         "components/berlin/portfolio.v1.tera",
         "components/berlin/resource_card.v1.tera",

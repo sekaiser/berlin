@@ -4,17 +4,13 @@
   const page = document.querySelector(".study-page");
   if (!page) return;
 
-  const abstract = page.querySelector(".frontmatter > .abstract");
-  const introduction = page.querySelector(".study-introduction");
-  if (abstract && introduction) introduction.prepend(abstract);
-
   const toc = page.querySelector(".frontmatter .toc");
   const contents = page.querySelector(".study-contents");
   const navigation = contents?.querySelector("nav");
   if (toc && contents && navigation) {
     navigation.append(toc);
     contents.hidden = false;
-    const wide = matchMedia("(min-width: 1200px)");
+    const wide = matchMedia("(min-width: 980px)");
     const updateContents = () => { contents.open = wide.matches; };
     updateContents();
     wide.addEventListener("change", updateContents);

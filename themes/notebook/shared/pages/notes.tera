@@ -3,7 +3,6 @@
 
 {% block overview_kind %}notebook-index{% endblock overview_kind %}
 {% block overview_opening %}
-    <p class="journal-label">The notebook</p>
     <h1>Thinking <em>in writing.</em></h1>
     <p class="journal-lead">Notes on software, systems, and things I’m trying to understand.</p>
 {% endblock overview_opening %}

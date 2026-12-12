@@ -1,24 +1,32 @@
 {% import "macros/tag.tera" as tags %}
-{% import "macros/notebook_preview.tera" as previews %}
-{% import "macros/notebook_entry_layout.tera" as layout %}
-{% macro entry(title, description, date, target, topics, preview=false, heading_level=3, kind="article", featured=false, preview_side="auto") %}
-{% if preview_side == "auto" %}{% set preview_side = layout::preview_side(target=target) | trim %}{% endif %}
-<article class="journal-entry{% if featured %} journal-entry--featured{% endif %}{% if preview and preview_side == "right" %} journal-entry--preview-right{% endif %}">
-  {% set artwork = previews::image(preview=preview) | trim %}
-  {% if artwork and preview_side != "right" %}<a class="journal-entry-visual" href="{{config_site_url}}{{target}}">{{artwork | safe}}</a>{% endif %}
+{% import "macros/editorial_image.tera" as previews %}
+{% import "macros/publication-metadata.tera" as metadata %}
+
+{% macro entry(title, description, date, target, topics, preview=false, heading_level=3, kind="article", format=false, minutes=false, anchor=false, excerpt_owner=false, annotation=false) %}
+{% if target is starting_with("/") and target is not starting_with("//") %}{% set target = config_site_url ~ target %}{% endif %}
+{% if not format and kind == "guide" %}{% set format = "Guide" %}{% endif %}
+<article class="journal-entry{% if preview %} journal-entry--illustrated{% endif %}"{% if anchor %} id="{{ anchor }}"{% endif %}>
   <div class="journal-entry-copy">
-    {% if featured %}<p class="journal-entry-label">Selected note</p>{% endif %}
-    <p class="journal-date">{% if kind == "guide" %}<span class="journal-kind">Guide</span>{% endif %}<span>Published</span><time datetime="{{date}}">{{date | date(format="%d %b %Y")}}</time></p>
-    {% if heading_level == 2 %}
-      <h2><a href="{{config_site_url}}{{target}}">{{title}}</a></h2>
-    {% else %}
-      <h3><a href="{{config_site_url}}{{target}}">{{title}}</a></h3>
+    <h{{ heading_level }}><a class="journal-entry-link" href="{{ target }}"><span>{{ title }}</span></a></h{{ heading_level }}>
+    {% if excerpt_owner or description %}
+    <div class="journal-excerpt">
+      {% if excerpt_owner %}{{ render_slot(owner=excerpt_owner, name="source_description") }}{% else %}<p>{{ description }}</p>{% endif %}
+    </div>
     {% endif %}
-    <div class="journal-excerpt">{{description | safe}}</div>
+    {% if annotation %}<div class="publication-annotation">{% for paragraph in annotation %}<p>{{ paragraph }}</p>{% endfor %}</div>{% endif %}
     {% if topics | length > 0 %}
-      <div class="journal-topics">{% for tag in topics %}{{ tags::tag(label=tag.name, target=tag.target) }}{% endfor %}</div>
+    <div class="journal-topics">
+      {% for tag in topics %}
+        {% if tag.name is defined %}
+          {{ tags::tag(label=tag.name, target=tag.target) }}
+        {% else %}
+          {% set slug = tag | slugify %}{{ tags::tag(label=tag, target="/tags/" ~ slug ~ ".html") }}
+        {% endif %}
+      {% endfor %}
+    </div>
     {% endif %}
+    {{ metadata::line(date=date, minutes=minutes, format=format) }}
   </div>
-  {% if artwork and preview_side == "right" %}<a class="journal-entry-visual" href="{{config_site_url}}{{target}}">{{artwork | safe}}</a>{% endif %}
+  {% if preview %}<div class="journal-entry-visual">{{ previews::image(preview=preview) }}</div>{% endif %}
 </article>
 {% endmacro entry %}

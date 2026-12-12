@@ -1,0 +1,13 @@
+{# Publication views supply resolved URLs. Legacy notebook views supply source paths. #}
+{% macro image(preview, lazy=true) %}
+{% if preview %}
+  {% if preview.url is defined %}
+    {% set source = preview.url %}
+  {% elif preview.source is starting_with("/") and preview.source is not starting_with("//") %}
+    {% set source = config_site_url ~ preview.source %}
+  {% else %}
+    {% set source = preview.source %}
+  {% endif %}
+  <img src="{{ source }}" alt="{{ preview.alt }}"{% if preview.width and preview.height %} width="{{ preview.width }}" height="{{ preview.height }}"{% endif %}{% if lazy %} loading="lazy"{% endif %} decoding="async">
+{% endif %}
+{% endmacro image %}

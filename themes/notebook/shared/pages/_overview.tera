@@ -1,6 +1,5 @@
 {% extends "_notebook.tera" %}
-{# Overview pages share the illustrated opening and ivory surface, not their contents.
-   Home and long-form articles intentionally retain their own compositions. #}
+{# Overview pages share an editorial opening and paper surface. #}
 {% block page_styles %}
   {{ super() }}
   <link rel="stylesheet" href="{{config_site_url}}/assets/css/overview.css">

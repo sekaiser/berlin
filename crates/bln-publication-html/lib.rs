@@ -2,6 +2,7 @@
 //! orchestration; it must not discover source roots or perform deployment.
 
 mod audit;
+mod reading;
 mod renderer;
 pub use renderer::*;
 

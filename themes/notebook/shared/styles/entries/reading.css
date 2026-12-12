@@ -19,9 +19,8 @@
 .reading-tag-options { display: flex; flex-wrap: wrap; gap: 0 8px; }
 .reading-tag-count { margin-inline-start: 7px; font-weight: 400; font-variant-numeric: tabular-nums; }
 .reading-tag-description { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.reading-tag-options .paper-tag { min-height: 44px; padding: 4px 12px 4px 23px; border: 0; background: transparent; font-family: var(--font-reading); font-size: .73rem; }
 /* A 30px paper tag inside a 44px touch target, using the shared tag palette. */
-.reading-tag-options .paper-tag::before { inset-block: 7px; }
+.reading-tag-options .paper-tag { --tag-face-inset: 7px; min-height: 44px; border: 0; background: transparent; }
 .reading-tag-options .paper-tag[aria-pressed="false"] { --tag-paper: transparent; --tag-ink: var(--muted); --tag-edge: var(--rule-strong); }
 .reading-no-results { padding: 28px 0; font: 1rem/1.7 var(--font-reading); }
 @media (max-width: 999px) {

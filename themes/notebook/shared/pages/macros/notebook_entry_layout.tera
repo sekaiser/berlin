@@ -1,2 +1,0 @@
-{# Project-overridable collection layout policy; artwork stays content-owned. #}
-{% macro preview_side(target) %}left{% endmacro preview_side %}

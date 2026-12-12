@@ -7,7 +7,7 @@ async function inspectTagPalette(page, screenshot) {
     slot: tag.dataset.tagColor,
     paper: getComputedStyle(tag, '::before').backgroundColor,
     ink: getComputedStyle(tag).color,
-    edge: getComputedStyle(tag, '::before').borderTopColor,
+    edge: getComputedStyle(tag, '::after').backgroundColor,
   })));
   assert.equal(colors.length, 64);
   assert.equal(new Set(colors.map(tag => tag.paper)).size, 64);

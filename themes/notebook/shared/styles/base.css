@@ -23,17 +23,6 @@ body {
   margin: 0; background-color: var(--canvas);
   color: var(--ink); font: 1rem/1.65 var(--font-interface);
 }
-/* Sparse, page-bound marginalia. Never float over the reading column or track scrolling. */
-.margin-sketches { display: none; position: absolute; inset: 0; overflow: hidden; pointer-events: none; user-select: none; }
-.margin-sketch-definitions { position: absolute; }
-@media screen and (min-width: 1320px) {
-  .margin-sketches { display: block; }
-  .margin-sketch { position: absolute; width: 80px; height: auto; opacity: .22; color: var(--moss-ink); stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-  .margin-sketch--left { top: calc(180px + var(--sketch-row) * 520px); left: max(16px, calc((100% - 1180px) / 4 - 20px)); }
-  .margin-sketch--right { top: calc(400px + var(--sketch-row) * 520px); right: max(16px, calc((100% - 1180px) / 4 - 20px)); color: var(--sky-ink); }
-  .sketch-node { fill: var(--moss); }
-  .sketch-accent { stroke: var(--accent); fill: var(--apricot); }
-}
 ::selection { background: #d4e5e9; color: var(--ink); }
 a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: .22em; }
 a:hover { color: var(--accent); }
