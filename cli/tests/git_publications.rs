@@ -35,6 +35,9 @@ fn run(root: &Path, args: &[&str]) -> String {
 fn git(path: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(path)
+        // A pre-commit hook inherits the author of the real commit.
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_DATE", "2025-01-02T03:04:05Z")

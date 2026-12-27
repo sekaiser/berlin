@@ -275,6 +275,9 @@
             (setenv "BERLIN_THEME_DIR" (expand-file-name "themes" repository))
             (setenv "GIT_CONFIG_NOSYSTEM" "1")
             (setenv "GIT_CONFIG_GLOBAL" "/dev/null")
+            (dolist (name '("GIT_AUTHOR_NAME" "GIT_AUTHOR_EMAIL"
+                            "GIT_COMMITTER_NAME" "GIT_COMMITTER_EMAIL"))
+              (setenv name nil))
             (setenv "GIT_AUTHOR_DATE" "2026-01-02T03:04:05Z")
             (setenv "GIT_COMMITTER_DATE" "2026-01-02T03:04:05Z")
             (make-directory "sample")

@@ -9,6 +9,9 @@ use crate::{Config, Content, Pin, capture, validate, watch_paths};
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(dir)
+        // A pre-commit hook inherits the author of the real commit.
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_DATE", "2020-03-01T10:00:00Z")
