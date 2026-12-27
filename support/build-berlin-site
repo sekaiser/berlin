@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Prepare an isolated local release. This script never pushes or deploys.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source_repo=$(cd -- "${1:?Supply the local public Berlin checkout or bare repository}" && pwd)
+revision=${2:-52425a3693b6147bf8f9a10b46e378e136b9f429}
+[[ $revision =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full Berlin commit ID" >&2; exit 1; }
+cd "$root"
+binary=${BERLIN_TEST_BINARY:-"$root/target/debug/bln"}
+if [[ -z ${BERLIN_TEST_BINARY:-} ]]; then cargo build --locked --bin bln; fi
+export BERLIN_THEME_DIR="$root/themes"
+BERLIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/berlin-site.XXXXXXXX")
+export BERLIN_DIR
+echo "Project $BERLIN_DIR" >&2
+cp -R support/berlin-site/. "$BERLIN_DIR/"
+git clone -q --bare --no-hardlinks --single-branch --branch main -- "$source_repo" "$BERLIN_DIR/source.git"
+git --git-dir="$BERLIN_DIR/source.git" merge-base --is-ancestor "$revision" refs/heads/main
+# Only the selected publication advances. The article always cites its original commit.
+sed "s/revision: \"[0-9a-f]*\"/revision: \"$revision\"/" support/berlin-site/berlin.pipeline.rhai >"$BERLIN_DIR/berlin.pipeline.rhai"
+"$binary" check --pipeline site --json
+"$binary" build --production --pipeline site
+release=$("$binary" release --production --pipeline site)
+"$binary" release-plan "$release"
+printf 'Sealed site %s/.berlin/releases/%s/site\n' "$BERLIN_DIR" "$release"

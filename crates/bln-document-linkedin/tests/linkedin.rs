@@ -293,3 +293,27 @@ fn announcements_retain_over_limit_text_for_review_and_count_unicode_characters(
         }]
     );
 }
+
+#[test]
+fn source_citations_project_labels_without_internal_targets() {
+    let mut note = document("citations", false);
+    note.blocks = vec![Block::Paragraph {
+        content: vec![Inline::Git(Box::new(berlin_document::GitReference {
+            target: "tools@revision:src/lib.rs#L1".into(),
+            embed: false,
+            source_line: 1,
+            content: vec![Inline::Text {
+                value: "Source lines".into(),
+            }],
+            title: None,
+            resolved: None,
+        }))],
+    }];
+    let draft = Renderer::default().render(&note);
+    assert!(draft.text.contains("Source lines"));
+    assert!(!draft.text.contains("tools@"));
+    let mut rendered = Vec::new();
+    use berlin_document_linkedin::fragment::{Context, write_blocks};
+    write_blocks(&note.blocks, &Context::default(), &mut rendered).unwrap();
+    assert_eq!(rendered, b"Source lines");
+}

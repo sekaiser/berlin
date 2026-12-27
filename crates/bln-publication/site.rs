@@ -27,6 +27,9 @@ fn local_scope() -> ResourceQuery {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SiteEntrySpec {
+    Repository {
+        id: String,
+    },
     Composed {
         key: String,
         route: String,
@@ -84,6 +87,9 @@ impl SiteSpec {
     pub fn add_tag_pages(&mut self, selection: ResourceQuery) {
         self.entries.push(SiteEntrySpec::TagPages { selection });
     }
+    pub fn add_repository(&mut self, id: String) {
+        self.entries.push(SiteEntrySpec::Repository { id });
+    }
     pub fn add_search(&mut self, selection: ResourceQuery) {
         self.entries.push(SiteEntrySpec::Search { selection });
     }
@@ -93,6 +99,10 @@ impl SiteSpec {
 }
 #[derive(Clone, Debug)]
 pub enum SiteRoute {
+    Repository {
+        source: ResourceRef,
+        page: git::Page,
+    },
     Composed {
         key: String,
         assembly: Arc<PublicationAssembly>,
@@ -261,6 +271,7 @@ fn site_property_bytes(spec: &SiteSpec, catalog: &PublicationCatalog) -> Result<
 
 fn entry_property_bytes(entry: &SiteEntrySpec, catalog: &PublicationCatalog) -> Result<usize> {
     match entry {
+        SiteEntrySpec::Repository { id } => Ok(id.len()),
         SiteEntrySpec::Composed { key, route, view } => {
             composed_page_bytes(key, route, view, catalog.limits())
         }
@@ -350,10 +361,58 @@ impl<'a> RoutePlan<'a> {
                 SiteEntrySpec::Composed { key, route, view } => {
                     self.add_composed(key, route, view, registry)?
                 }
+                SiteEntrySpec::Repository { id } => self.mount_repository(id)?,
                 SiteEntrySpec::LocalDocuments { selection, prefix } => {
                     self.add_document_selection(selection, prefix, source_ids, &mut spec.queries)?;
                 }
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn mount_repository(&mut self, id: &str) -> Result<()> {
+        let catalog = self.catalog;
+        let repo = catalog.repository(id)?;
+        let source = ResourceRef::new(ResourceId::git(id)?);
+        git::pages(repo, |page| {
+            self.insert(
+                git::route(repo, &page),
+                SiteRoute::Repository {
+                    source: source.clone(),
+                    page,
+                },
+            )
+        })
+    }
+
+    fn check_references(&self, source_ids: &BTreeSet<ResourceId>) -> Result<()> {
+        self.check_local_links(source_ids)?;
+        self.check_citations()
+    }
+
+    fn check_citations(&self) -> Result<()> {
+        for citation in self.catalog.citations() {
+            if !self
+                .document_routes
+                .contains_key(&ResourceId::local(&citation.document)?)
+            {
+                continue;
+            }
+            let repo = self.catalog.repository(&citation.repository)?;
+            let target = git::file_route(repo, &citation.commit, &citation.path);
+            let expected = ResourceId::git(&citation.repository)?;
+            if !matches!(
+                self.routes.get(&target),
+                Some(SiteRoute::Repository {
+                    source, page: git::Page::File { commit, path }
+                }) if source.id == expected && commit == &citation.commit && path == &citation.path
+            ) {
+                return Err(fail(
+                    Code::UnresolvedReference,
+                    "cited repository must be mounted in this site",
+                )
+                .source(&citation.document, Some(&citation.anchor)));
             }
         }
         Ok(())
@@ -661,7 +720,9 @@ impl<'a> RoutePlan<'a> {
                 SiteRoute::Tag { resources, .. } | SiteRoute::SearchIndex { resources } => {
                     consumed.extend(resources.iter().map(|reference| reference.id.clone()));
                 }
-                SiteRoute::Document { source } | SiteRoute::Redirect { source, .. } => {
+                SiteRoute::Repository { source, .. }
+                | SiteRoute::Document { source }
+                | SiteRoute::Redirect { source, .. } => {
                     consumed.insert(source.id.clone());
                 }
                 SiteRoute::Composed { assembly, .. } => {
@@ -695,7 +756,7 @@ impl SiteAssembly {
 
         let mut plan = RoutePlan::new(&catalog);
         plan.resolve_source_pages(&mut spec, &source_ids, registry)?;
-        plan.check_local_links(&source_ids)?;
+        plan.check_references(&source_ids)?;
         plan.resolve_generated_pages(&mut spec)?;
         plan.validate_limits(&spec, property_bytes)?;
         let composition_fingerprint = plan.fingerprint(&spec)?;

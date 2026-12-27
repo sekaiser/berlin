@@ -1068,6 +1068,7 @@ impl Session<'_> {
             .ok_or_else(|| error(Code::UnsafeUrl, "missing original resource URL"))?;
         let (kind_class, kind_label) = resource_kind(descriptor.kind.as_str());
         let (publisher, preview, reading_minutes) = match entry.handle() {
+            ResourceHandle::Repository(_) => (None, None, None),
             ResourceHandle::External(record) => (
                 record.resource.publisher.as_deref(),
                 record.resource.preview.as_ref().map(PreviewView::from),

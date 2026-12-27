@@ -200,6 +200,7 @@ impl<W: Write> FragmentWriter<'_, W> {
                 self.link(content, &format!("#{}", target.0))
             }
             Inline::DocumentLink(link) => self.document_link(link),
+            Inline::Git(link) => self.inlines(&link.content),
             Inline::Image {
                 source,
                 description,

@@ -245,18 +245,12 @@ impl References {
     fn map_inlines(&self, inlines: &mut Vec<Inline>) -> Result<(), String> {
         let mut output = Vec::new();
         for mut inline in std::mem::take(inlines) {
-            match &mut inline {
-                Inline::Text { value } => {
-                    output.extend(self.text_inlines(value)?);
-                    continue;
-                }
-                Inline::Emphasis { content }
-                | Inline::Strong { content }
-                | Inline::Strikethrough { content }
-                | Inline::Link { content, .. }
-                | Inline::CrossReference { content, .. } => self.map_inlines(content)?,
-                Inline::DocumentLink(link) => self.map_inlines(&mut link.content)?,
-                _ => {}
+            if let Inline::Text { value } = &inline {
+                output.extend(self.text_inlines(value)?);
+                continue;
+            }
+            if let Some(content) = inline.child_inlines_mut() {
+                self.map_inlines(content)?;
             }
             output.push(inline);
         }

@@ -6,6 +6,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Block, ComponentId, ContentId, Document, DocumentValidationError, Inline};
 
+/// Keep authored targets separate from ordinary URLs. Only catalog assembly
+/// may grant a browser destination from the selected repository snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GitReference {
+    pub target: String,
+    pub embed: bool,
+    pub source_line: usize,
+    pub content: Vec<Inline>,
+    pub title: Option<String>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<GitDestination>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GitDestination {
+    pub anchor: ComponentId,
+    pub path: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DocumentLink {
     pub target: ContentId,
@@ -116,12 +135,17 @@ pub fn plain_text(inlines: &[Inline]) -> String {
         match inline {
             Inline::Math { tex } => text.push_str(tex),
             Inline::Text { value } | Inline::Code { value } => text.push_str(value),
-            Inline::Emphasis { content }
-            | Inline::Strong { content }
-            | Inline::Strikethrough { content }
-            | Inline::CrossReference { content, .. }
-            | Inline::Link { content, .. } => text.push_str(&plain_text(content)),
-            Inline::DocumentLink(link) => text.push_str(&plain_text(&link.content)),
+            Inline::Emphasis { .. }
+            | Inline::Strong { .. }
+            | Inline::Strikethrough { .. }
+            | Inline::CrossReference { .. }
+            | Inline::Link { .. }
+            | Inline::DocumentLink(_)
+            | Inline::Git(_) => {
+                if let Some(label) = inline.child_inlines() {
+                    text.push_str(&plain_text(label));
+                }
+            }
             Inline::Image { description, .. } => text.push_str(&plain_text(description)),
             Inline::SoftBreak | Inline::LineBreak => text.push(' '),
             Inline::Html { .. } | Inline::FootnoteReference { .. } => {}

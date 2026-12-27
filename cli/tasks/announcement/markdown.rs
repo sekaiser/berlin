@@ -263,6 +263,23 @@ impl Edition<'_> {
             Inline::Emphasis { content } => self.decorated(content, "*"),
             Inline::Strong { content } => self.decorated(content, "**"),
             Inline::Strikethrough { content } => self.decorated(content, "~~"),
+            Inline::Link { .. }
+            | Inline::Image { .. }
+            | Inline::DocumentLink(_)
+            | Inline::Git(_)
+            | Inline::CrossReference { .. } => self.reference(value),
+            Inline::Html { value } => self.html(value),
+            Inline::Text { .. }
+            | Inline::Code { .. }
+            | Inline::Math { .. }
+            | Inline::SoftBreak
+            | Inline::LineBreak
+            | Inline::FootnoteReference { .. } => Ok(literal_inline(value)),
+        }
+    }
+
+    fn reference(&mut self, value: &Inline) -> Result<String, Error> {
+        match value {
             Inline::Link {
                 destination,
                 content,
@@ -274,14 +291,12 @@ impl Edition<'_> {
                 ..
             } => self.link(description, source, "!"),
             Inline::DocumentLink(link) => self.document_link(link),
+            Inline::Git(link) => match &link.resolved {
+                Some(target) => self.link(&link.content, &target.path, ""),
+                None => self.inlines(&link.content),
+            },
             Inline::CrossReference { target, content } => self.cross_reference(target, content),
-            Inline::Html { value } => self.html(value),
-            Inline::Text { .. }
-            | Inline::Code { .. }
-            | Inline::Math { .. }
-            | Inline::SoftBreak
-            | Inline::LineBreak
-            | Inline::FootnoteReference { .. } => Ok(literal_inline(value)),
+            _ => unreachable!("only references are dispatched here"),
         }
     }
 
@@ -550,6 +565,42 @@ mod tests {
             output.ends_with(
                 "Originally published at https://example.test/notebook/notes/one.html.\n"
             )
+        );
+    }
+
+    #[test]
+    fn git_edition_links_resolve_against_the_website_base() {
+        let mount = Url::parse("https://example.test/notebook/").unwrap();
+        let original = mount.join("notes/article.html").unwrap();
+        let mut edition = Edition {
+            original: &original,
+            mount: &mount,
+            documents: &HashMap::new(),
+            warnings: vec![],
+        };
+        let mut link = berlin_document::GitReference {
+            target: "library@rev:file#L1".into(),
+            source_line: 3,
+            embed: false,
+            title: None,
+            content: vec![Inline::Text {
+                value: "Source".into(),
+            }],
+            resolved: None,
+        };
+        assert_eq!(
+            edition
+                .inline(&Inline::Git(Box::new(link.clone())))
+                .unwrap(),
+            "Source"
+        );
+        link.resolved = Some(berlin_document::GitDestination {
+            anchor: ComponentId("bln-git-1".into()),
+            path: "/projects/library/src/rev/file.html#L1".into(),
+        });
+        assert_eq!(
+            edition.inline(&Inline::Git(Box::new(link))).unwrap(),
+            "[Source](<https://example.test/notebook/projects/library/src/rev/file.html#L1>)"
         );
     }
 

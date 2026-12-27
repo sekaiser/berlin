@@ -13,6 +13,7 @@ branch. Social-platform API publishing is not implemented.
 
 | Location | Responsibility |
 | --- | --- |
+| [bln-git](crates/bln-git/) | Offline capture of selected Git objects, patches, historical files and deterministic downloads. |
 | [bln-document](crates/bln-document/) | Document types, metadata, provenance, and semantic validation. |
 | [markdown](crates/markdown/) | Markdown parsing, supported Hugo shortcodes, and HTML rendering of Markdown. |
 | [bln-math](crates/bln-math/) | Bounded, offline TeX-equation rendering to native MathML and its structural stylesheet. |
@@ -32,7 +33,8 @@ branch. Social-platform API publishing is not implemented.
 
 ```text
 Org / Markdown / LaTeX → DocumentCollection ┐
-YAML / CSV → ExternalResourceCollection ────┴→ PublicationCatalog
+YAML / CSV → ExternalResourceCollection ────┼→ PublicationCatalog
+Local Git → Snapshot ───────────────────────┘
                                               → queries / curation
                                               → Rust or Rhai composition
                                               → PublicationAssembly or SiteAssembly
@@ -57,9 +59,18 @@ Publication and modification dates use `YYYY-MM-DD`, not timestamps.
 
 `PublicationCatalog` excludes drafts before indexing eligible metadata. It keeps
 the full eligible local collection for link validation, separately from any
-selected portfolio subset. Local and external identities are tagged. External
+selected portfolio subset. Local, external and Git identities are tagged. External
 resources have metadata and original URLs, but no invented semantic bodies.
 No external page is fetched during ingestion or rendering.
+
+A [Git source](docs/git-publications.md) resolves the selected ref once during
+execution. The catalog keeps one shared snapshot per logical ID, resolves
+citations against eligible text blobs and records their exact ranges. The
+route planner checks that each cited file belongs to the mounted repository.
+The repository renderer escapes Markdown HTML, restricts image content and
+renders selected files and patches from memory. It uses the website's owned
+Tera slots, collision checks and output transaction. Repository evidence is
+sealed with the site. Article editions still come from local documents.
 
 `compose` invokes a named one-argument Rhai composer after catalog preparation.
 Rust builders and `view!` construct the same normalized component specification.

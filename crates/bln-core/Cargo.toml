@@ -12,6 +12,7 @@ description = "A runtime for Berlin"
 path = "src/lib.rs"
 
 [dependencies]
+berlin_git.workspace = true
 berlin_publication.workspace = true
 serde.workspace = true
 url.workspace = true

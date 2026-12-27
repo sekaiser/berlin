@@ -176,6 +176,17 @@ fn watch_paths_for(project: &Project, pipeline: &str) -> Result<Vec<std::path::P
     Ok(paths)
 }
 
+fn watch_repository(
+    paths: &mut Vec<std::path::PathBuf>,
+    project: &Project,
+    pattern: &str,
+    config: &berlin_git::Config,
+) -> Result<(), Error> {
+    let path = crate::util::fs::resolve_source(project, std::path::Path::new(pattern))?;
+    paths.extend(berlin_git::watch_paths(&path, config)?);
+    Ok(())
+}
+
 fn append_node_watch_paths(
     paths: &mut Vec<std::path::PathBuf>,
     project: &Project,
@@ -186,6 +197,9 @@ fn append_node_watch_paths(
         .and_then(|config| config.theme.as_ref())
     {
         paths.push(crate::tasks::theme::theme_root(project.root(), theme)?);
+    }
+    if let Operation::LoadGit { pattern, config } = operation {
+        return watch_repository(paths, project, pattern, config);
     }
     if let Some(pattern) = operation.source_pattern()
         && !matches!(operation, Operation::LoadCss { .. })
@@ -232,7 +246,10 @@ fn ignored_watch_path(
         return false;
     };
     match first {
-        ".git" => true,
+        ".git" => !matches!(
+            components.next().and_then(|part| part.as_os_str().to_str()),
+            Some("refs" | "packed-refs")
+        ),
         ".berlin" => components
             .next()
             .is_none_or(|part| part.as_os_str() != "generated"),
@@ -252,9 +269,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn watches_declared_repository_refs_and_tag_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("repo.git");
+        for name in ["refs", "objects"] {
+            std::fs::create_dir_all(directory.join(name)).unwrap();
+        }
+        std::fs::write(directory.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let project = Project::new(root.path().to_owned(), vec![]);
+        for (revision, tags, watched) in [
+            ("refs/heads/main".to_owned(), false, true),
+            ("a".repeat(40), true, true),
+            ("a".repeat(40), false, false),
+        ] {
+            let source = format!(
+                r#"
+                let git = load_git("repo.git", #{{id:"lib", revision:"{revision}", tags:{tags}}});
+                pipeline site {{
+                    output render_html(compose(catalog([git]),repository_site("lib")),"_site",html_config(#{{url:"https://example.org/"}}));
+                }}
+            "#
+            );
+            std::fs::write(root.path().join("berlin.pipeline.rhai"), source).unwrap();
+            assert_eq!(
+                watch_paths(&project)
+                    .unwrap()
+                    .contains(&directory.canonicalize().unwrap()),
+                watched
+            );
+        }
+    }
+
+    #[test]
     fn watcher_ignores_output_and_state_but_keeps_org_exports() {
         let root = std::path::Path::new("/project");
         let output = root.join("public");
+        assert!(!ignored_watch_path(
+            &root.join(".git/refs/heads/main"),
+            root,
+            &output
+        ));
+        assert!(!ignored_watch_path(
+            &root.join(".git/packed-refs"),
+            root,
+            &output
+        ));
         for path in [
             "public/papers/new.pdf",
             ".berlin-stage-abc/papers/new.pdf",

@@ -368,6 +368,23 @@ fn inline_leaf(value: &NodeValue) -> Option<Inline> {
 fn link_from_node<'a>(node: &'a AstNode<'a>, link: &comrak::nodes::NodeLink) -> Inline {
     let content = inlines_from_children(node);
     let title = nonempty(&link.title);
+    if let Some((scheme @ ("git" | "git-embed"), target)) = link.url.split_once(':')
+        && !target.starts_with("//")
+    {
+        let origin = link
+            .title
+            .strip_prefix("berlin-org-line=")
+            .and_then(|line| line.parse().ok())
+            .filter(|line| *line > 0);
+        return Inline::Git(Box::new(berlin_document::GitReference {
+            target: target.to_owned(),
+            embed: scheme == "git-embed",
+            source_line: origin.unwrap_or_else(|| node.data.borrow().sourcepos.start.line),
+            content,
+            title: if origin.is_some() { None } else { title },
+            resolved: None,
+        }));
+    }
     if let Some(destination) = link.url.strip_prefix("id:") {
         let (target, fragment) = destination
             .split_once('#')

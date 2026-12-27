@@ -79,3 +79,36 @@ fn references_include_nested_quotes_tables_and_footnotes_but_not_code() {
             .any(|reference| reference.excerpt == "A footnote reference.")
     );
 }
+
+#[test]
+fn git_targets_are_typed_and_located_without_interpreting_source_examples() {
+    let source = Source::in_memory(
+        "---\nid: note\n---\nRead [the **source**](git:tools@main:src/a%20b.rs#L1-L3).\n\n[quote](git-embed:tools@main:file#L2 \"berlin-org-line=12\")\n\n[mirror](git://example.org/tools)\n\n`[literal](git:unknown)`\n",
+    );
+    let doc = Parser::new().parse(&source).unwrap();
+    let citation = |block: usize, offset: usize| {
+        let Block::Paragraph { content } = &doc.blocks[block] else {
+            panic!()
+        };
+        let Inline::Git(link) = &content[offset] else {
+            panic!()
+        };
+        link
+    };
+    let link = citation(0, 1);
+    assert_eq!(link.target, "tools@main:src/a%20b.rs#L1-L3");
+    assert_eq!(link.source_line, 4);
+    assert_eq!(berlin_document::plain_text(&link.content), "the source");
+    assert!(!link.embed);
+    assert!(link.resolved.is_none());
+    let quote = citation(1, 0);
+    assert!(quote.embed);
+    assert_eq!(quote.source_line, 12);
+    assert_eq!(quote.title, None);
+    assert!(
+        matches!(&doc.blocks[2], Block::Paragraph { content } if matches!(&content[0], Inline::Link { .. }))
+    );
+    assert!(
+        matches!(&doc.blocks[3], Block::Paragraph { content } if matches!(&content[0], Inline::Code { .. }))
+    );
+}

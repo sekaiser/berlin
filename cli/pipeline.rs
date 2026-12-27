@@ -102,18 +102,17 @@ pub fn print_current_plan(
 
 fn operation_name(operation: &Operation, label: &str) -> String {
     match operation {
-        Operation::LoadLatex { pattern }
-        | Operation::LoadOrg { pattern }
-        | Operation::LoadMarkdown { pattern }
-        | Operation::LoadData { pattern }
-        | Operation::LoadCss { pattern }
-        | Operation::LoadAssets { pattern } => format!("{label} {pattern}"),
+        Operation::LoadGit { pattern, config } => {
+            format!("{label} {pattern} {}@{}", config.id, config.revision)
+        }
         Operation::Compose { composer } => format!("{label} {}", composer.name()),
         Operation::CompileDiagrams { engine } => format!("{label} ({})", engine.program()),
         Operation::ExportOrg { backend, section } => format!("{label} ({backend}, {section})"),
         Operation::ParseResources { namespace } => format!("{label} ({namespace})"),
         Operation::MapDocuments { mapper } => format!("{label} ({})", mapper.as_str()),
-        _ => label.into(),
+        _ => operation
+            .source_pattern()
+            .map_or_else(|| label.into(), |pattern| format!("{label} {pattern}")),
     }
 }
 

@@ -11,7 +11,7 @@ mod date;
 mod local_references;
 mod references;
 pub use date::{InvalidPublicationDate, PublicationDate};
-pub use references::{DocumentLink, ReferenceOccurrence, plain_text};
+pub use references::{DocumentLink, GitDestination, GitReference, ReferenceOccurrence, plain_text};
 
 use std::collections::BTreeMap;
 
@@ -159,6 +159,7 @@ fn validate_inlines(inlines: &[Inline]) -> Result<(), DocumentValidationError> {
         | Inline::CrossReference { content, .. }
         | Inline::Link { content, .. } => validate_inlines(content),
         Inline::DocumentLink(link) => validate_inlines(&link.content),
+        Inline::Git(link) => validate_inlines(&link.content),
         Inline::Image { description, .. } => validate_inlines(description),
         _ => Ok(()),
     })
@@ -494,6 +495,7 @@ pub enum Inline {
         content: Vec<Inline>,
     },
     DocumentLink(DocumentLink),
+    Git(Box<GitReference>),
     Image {
         source: String,
         title: Option<String>,
@@ -510,6 +512,20 @@ pub enum Inline {
 }
 
 impl Inline {
+    /// Nested markup that can be changed when resolving authoring references.
+    pub fn child_inlines_mut(&mut self) -> Option<&mut Vec<Inline>> {
+        match self {
+            Self::CrossReference { content, .. }
+            | Self::Emphasis { content }
+            | Self::Strong { content }
+            | Self::Strikethrough { content }
+            | Self::Link { content, .. } => Some(content),
+            Self::DocumentLink(link) => Some(&mut link.content),
+            Self::Git(link) => Some(&mut link.content),
+            _ => None,
+        }
+    }
+
     /// Nested markup rendered inline. An image description has its own plain-text projection.
     pub fn child_inlines(&self) -> Option<&[Inline]> {
         match self {
@@ -519,6 +535,7 @@ impl Inline {
             | Self::Strikethrough { content }
             | Self::Link { content, .. } => Some(content),
             Self::DocumentLink(link) => Some(&link.content),
+            Self::Git(link) => Some(&link.content),
             _ => None,
         }
     }

@@ -49,7 +49,7 @@ impl CatalogSnapshot {
                     original_url: entry.original_url().map(str::to_owned),
                     document_digest: match entry.handle() {
                         ResourceHandle::Local(entry) => Some(entry.document_digest.clone()),
-                        ResourceHandle::External(_) => None,
+                        ResourceHandle::External(_) | ResourceHandle::Repository(_) => None,
                     },
                 })
                 .collect(),

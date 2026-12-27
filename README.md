@@ -106,6 +106,12 @@ I use [Rhai](docs/unified-publications.md) to describe which documents belong in
 
 The two branches share a catalog definition. Each pipeline runs separately. Use `target/debug/bln plan --pipeline site` to inspect the graph or `target/debug/bln build --pipeline site --dry-run` to preview its effects.
 
+## Publish a repository
+
+A [Git publication](docs/git-publications.md) turns a local repository into a static site with a README, file browser, documentation and selected commit diffs. The same source can live inside a notebook. An article can [quote lines from an exact commit](docs/git-references.md) and link readers back to the file. The file links back to each passage.
+
+[Berlin’s own site definition](support/berlin-site/berlin.pipeline.rhai) pairs the source tree with a short article about how Berlin anchors code listings.
+
 ## What gets published
 
 I often keep editing a note after I’ve published it. When I prepare an announcement, I want to quote the version readers can see, even if the draft in Emacs has moved on.

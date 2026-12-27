@@ -29,6 +29,12 @@ impl<'a> NodeExecutor<'a> {
     ) -> Result<Option<RuntimeArtifact>, Error> {
         let signature = node.operation.signature();
         validate_input_count(node, signature.inputs.len())?;
+        if let Operation::LoadGit { pattern, config } = &node.operation {
+            let path = crate::util::fs::resolve_source(self.project, Path::new(pattern))?;
+            let repo = berlin_git::capture(&path, config)
+                .with_context(|| format!("Git source {}", config.id))?;
+            return Ok(Some(RuntimeArtifact::Repository(std::sync::Arc::new(repo))));
+        }
         if let Some(pattern) = node.operation.source_pattern() {
             return self.load_source(signature.output, pattern);
         }
@@ -110,6 +116,7 @@ impl<'a> NodeExecutor<'a> {
     ) -> Result<Option<RuntimeArtifact>, Error> {
         let mut documents = Vec::new();
         let mut resources = Vec::new();
+        let mut repositories = Vec::new();
         for dependency in &node.dependencies {
             match self
                 .artifacts
@@ -117,6 +124,7 @@ impl<'a> NodeExecutor<'a> {
                 .context("missing catalog input")?
             {
                 RuntimeArtifact::Documents(batch) => documents.push(batch.clone()),
+                RuntimeArtifact::Repository(repo) => repositories.push(repo.clone()),
                 RuntimeArtifact::ExternalResources(batch) => resources.push(batch.clone()),
                 _ => anyhow::bail!("catalog accepts only typed document/resource batches"),
             }
@@ -126,7 +134,8 @@ impl<'a> NodeExecutor<'a> {
             &options.resource_limits,
             &options.limits,
         )?;
-        let catalog = berlin_publication::PublicationCatalog::with_document_batches(
+        let catalog = berlin_publication::PublicationCatalog::with_sources(
+            repositories,
             documents,
             resources,
             options.clone(),
