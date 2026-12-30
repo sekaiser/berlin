@@ -17,7 +17,6 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use berlin_core::NodeId;
-use berlin_core::Operation;
 use berlin_core::PipelineNode;
 use berlin_core::PipelinePlan;
 
@@ -258,15 +257,7 @@ fn collect_source_inputs(
 
 // Derived artifacts (including exported Markdown) are not independent inputs.
 fn is_source_node(node: &PipelineNode) -> bool {
-    matches!(
-        node.operation,
-        Operation::LoadOrg { .. }
-            | Operation::LoadLatex { .. }
-            | Operation::LoadMarkdown { .. }
-            | Operation::LoadData { .. }
-            | Operation::LoadCss { .. }
-            | Operation::LoadAssets { .. }
-    )
+    node.operation.source_pattern().is_some()
 }
 
 fn collect_receipt_inputs(context: &ReceiptContext<'_>) -> Result<Vec<InputReceipt>, Error> {
@@ -306,11 +297,7 @@ fn collect_artifact_inputs(
         RuntimeArtifact::TextSources(batch) => {
             collect_text_inputs(inputs, project_root, &batch.files);
             if batch.kind == TextSourceKind::Org {
-                for source in &batch.files {
-                    if let Some(input) = inputs.get_mut(&source.uri) {
-                        input.content_id = org_content_id(&source.text);
-                    }
-                }
+                record_org_ids(inputs, &batch.files);
             }
         }
         RuntimeArtifact::StaticSources {
@@ -319,12 +306,39 @@ fn collect_artifact_inputs(
         } => {
             collect_asset_inputs(inputs, project_root, source_root, snapshot)?;
         }
+        RuntimeArtifact::Repository(repo) => return collect_repository_input(inputs, repo),
         RuntimeArtifact::Catalog(_)
         | RuntimeArtifact::Composed(_)
         | RuntimeArtifact::ExternalResources(_)
         | RuntimeArtifact::Documents(_) => {}
     }
     Ok(())
+}
+
+// Different selections can share one physical checkout.
+fn collect_repository_input(
+    inputs: &mut BTreeMap<String, InputReceipt>,
+    repo: &berlin_git::Snapshot,
+) -> Result<(), Error> {
+    let path = berlin_publication::ResourceId::git(&repo.config.id)?.to_string();
+    let evidence = berlin_publication::git::Evidence::from_snapshot(repo)?;
+    inputs.insert(
+        path.clone(),
+        InputReceipt {
+            path,
+            sha256: evidence.digest()?,
+            content_id: None,
+        },
+    );
+    Ok(())
+}
+
+fn record_org_ids(inputs: &mut BTreeMap<String, InputReceipt>, sources: &[SourceFile]) {
+    for source in sources {
+        if let Some(input) = inputs.get_mut(&source.uri) {
+            input.content_id = org_content_id(&source.text);
+        }
+    }
 }
 
 fn collect_paper_inputs(
@@ -525,6 +539,7 @@ fn digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use berlin_core::Operation;
 
     #[test]
     fn f12_composed_receipt_uses_consumed_scripts_templates_and_source_bytes() {

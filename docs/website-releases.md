@@ -9,6 +9,10 @@ existing GitHub.com Pages site. This adapter uses a dedicated `gh-pages` branch,
 not a custom Actions artifact workflow. It does not configure the repository,
 change its default branch, or run on `build`, `plan`, `check`, or `serve`.
 
+The [Berlin repository example](git-publications.md#rehearse-berlins-production-release)
+uses this same workflow. Its `publication.json` binds the selected tree,
+history, tags, policies and citations to the sealed inventory.
+
 ## Declare a destination
 
 Attach a destination to the existing website output in your Rhai pipeline:

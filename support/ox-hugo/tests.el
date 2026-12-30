@@ -226,4 +226,110 @@
       (insert keywords)
       (should-error (berlin-ox-hugo-add-preview nil 'hugo)))))
 
+(ert-deftest berlin-export-preserves-pinned-git-links-and-source-lines ()
+  (let* ((directory (make-temp-file "berlin-git-export-" t))
+         (source (expand-file-name "source.org" directory))
+         (target "app@52425a3693b6147bf8f9a10b46e378e136b9f429:src/a%20b.rs#L2-L5"))
+    (unwind-protect
+        (progn
+          (with-temp-file source
+            (insert ":PROPERTIES:\n:ID: git-example\n:END:\n#+TITLE: Examples\n\n"
+                    "* Hidden :noexport:\n[[git:private][No]]\n\n* Published\n"
+                    "See [[git:" target "][the code]].\n\n"
+                    "[[git-embed:" target "][The implementation]]\n\n"
+                    "#+begin_src emacs-lisp :exports results\n(error \"Do not run Babel\")\n#+end_src\n"))
+          (let ((command-line-args-left (list directory "notes" source)))
+            (berlin-ox-hugo-command nil))
+          (with-temp-buffer
+            (insert-file-contents (expand-file-name "content/notes/source.md" directory))
+            (let ((output (buffer-string)))
+              (should-not (string-match-p "private" output))
+              (should (string-match-p (regexp-quote (concat "[the code](<git:" target
+                                                           "> \"berlin-org-line=10\")")) output))
+              (should (string-match-p (regexp-quote (concat "[The implementation](<git-embed:" target
+                                                           "> \"berlin-org-line=12\")")) output)))))
+      (when-let* ((buffer (get-file-buffer source))) (kill-buffer buffer))
+      (delete-directory directory t))))
+
+(ert-deftest berlin-git-quotation-survives-a-rename ()
+  (let* ((binary (getenv "BERLIN_TEST_BINARY"))
+         (repository (getenv "BERLIN_TEST_REPOSITORY")))
+    (skip-unless (and binary repository))
+    (let* ((directory (make-temp-file "berlin-git-article-" t))
+           (default-directory (file-name-as-directory directory))
+           (process-environment (copy-sequence process-environment))
+           (source (expand-file-name "note.org" directory)))
+      (unwind-protect
+          (cl-labels
+              ((run (program &rest args)
+                 (with-temp-buffer
+                   (let ((status (apply #'call-process program nil t nil args)))
+                     (unless (equal status 0)
+                       (ert-fail (list program args status (buffer-string))))
+                     (string-trim (buffer-string)))))
+               (git (&rest args) (apply #'run "git" "-C" "sample" args))
+               (publish ()
+                 (run binary "check" "--pipeline" "site" "--json")
+                 (run binary "build" "--pipeline" "site" "--production")))
+            (setenv "BERLIN_DIR" directory)
+            (setenv "BERLIN_THEME_DIR" (expand-file-name "themes" repository))
+            (setenv "GIT_CONFIG_NOSYSTEM" "1")
+            (setenv "GIT_CONFIG_GLOBAL" "/dev/null")
+            (dolist (name '("GIT_AUTHOR_NAME" "GIT_AUTHOR_EMAIL"
+                            "GIT_COMMITTER_NAME" "GIT_COMMITTER_EMAIL"))
+              (setenv name nil))
+            (setenv "GIT_AUTHOR_DATE" "2026-01-02T03:04:05Z")
+            (setenv "GIT_COMMITTER_DATE" "2026-01-02T03:04:05Z")
+            (make-directory "sample")
+            (git "init" "-b" "main")
+            (git "config" "user.name" "Test")
+            (git "config" "user.email" "test@example.test")
+            (with-temp-file "sample/lib.rs" (insert "// not quoted\nfn original() {}\n// end\n"))
+            (git "add" "lib.rs")
+            (git "commit" "-m" "First")
+            (let* ((revision (git "rev-parse" "HEAD"))
+                   (target (concat "lib@" revision ":lib.rs#L2-L3"))
+                   (route (concat "projects/lib/src/" revision "/lib.rs.html")))
+              (with-temp-file source
+                (insert ":PROPERTIES:\n:ID: note\n:END:\n#+TITLE: Citation\n#+HUGO_SLUG: note\n#+DATE: 2026-01-03\n\n"
+                        "See [[git:" target "][the function]].\n\n"
+                        "[[git-embed:" target "][Implementation]]\n"))
+              (with-temp-file "berlin.pipeline.rhai"
+                (insert "pipeline org { output export_org(load_org(\"*.org\"), \"ox-hugo\", \"export\", \"notes\"); }\n"
+                        "let c = catalog([documents(load_markdown(\"export/content/notes/*.md\")),"
+                        "load_git(\"sample\", #{id:\"lib\",revision:\"refs/heads/main\",prefix:\"projects/lib\","
+                        "pins:[#{commit:\"" revision "\",path:\"lib.rs\"}]})],"
+                        "publication_options(#{source_site_url:\"https://example.test/berlin\"}));\n"
+                        "pipeline site { output render_html(compose(c, notebook(#{repositories:[\"lib\"]})),"
+                        "\"_site\",html_config(#{theme:\"@notebook\",url:\"https://example.test/berlin\"})); }"))
+              (run binary "build" "--pipeline" "org")
+              (publish)
+              (git "mv" "lib.rs" "moved.rs")
+              (git "commit" "-m" "Rename")
+              (publish)
+              (with-temp-buffer
+                (insert-file-contents "_site/notes/note.html")
+                (let ((html (buffer-string)))
+                  (should (string-match-p (regexp-quote (concat "/berlin/" route "#L2-L3")) html))
+                  (should (string-match-p "original" html))
+                  (should-not (string-match-p "not quoted" html))
+                  (should (string-match-p "data-line=\"2\"" html))
+                  (should-not (string-match-p "git-embed:" html))))
+              (with-temp-buffer
+                (insert-file-contents (concat "_site/" route))
+                (should (search-forward "/berlin/notes/note.html#bln-git-1" nil t)))
+              ;; Invalid line ranges must refer back to the authored Org line,
+              ;; regardless of the number of lines in exported front matter.
+              (with-temp-buffer
+                (insert-file-contents source)
+                (search-forward "#L2-L3")
+                (replace-match "#L2-L5")
+                (write-region nil nil source nil 'silent))
+              (run binary "build" "--pipeline" "org")
+              (with-temp-buffer
+                (should-not (zerop (call-process binary nil t nil "check" "--pipeline" "site" "--json")))
+                (should (string-match-p "note (line 8)" (buffer-string)))
+                (should (string-match-p "inclusive line range" (buffer-string))))))
+        (delete-directory directory t)))))
+
 ;;; tests.el ends here

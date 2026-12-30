@@ -1,5 +1,10 @@
 # Publication search
 
+For [mounted repositories](git-publications.md), a site's search selection
+indexes the project, current paths and the first 4 KiB of Markdown prose in
+each eligible document. Source files, fenced examples, patches and historical
+files do not contribute their bodies. Search results use the mounted routes.
+
 Add `pages/search.tera` to opt a website into search. Without that template,
 Berlin generates neither a search page nor an index and existing themes are
 unchanged. The [publishing fixture](../themes/notebook/shared/pages/search.tera)

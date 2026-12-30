@@ -132,6 +132,24 @@ onto the same destination.  Remote images remain remote and are not fetched."
         (error "Attachment changed while exporting: %s" path))
       (concat "/attachments/" hash "/" (url-hexify-string name)))))
 
+(defun berlin-mark-git-lines (_backend)
+  "Tag Git references in the export copy before Org removes private sections."
+  (save-excursion
+    (goto-char (point-min))
+    (while (re-search-forward "\\[\\[git\\(?:-embed\\)?:" nil t)
+      (let ((position (match-beginning 0)))
+        (put-text-property position (1+ position) 'berlin-git-line
+                           (line-number-at-pos position))))))
+
+(defun berlin-git-link (link description raw)
+  "Preserve the citation and original line without consulting a Git repository."
+  (let* ((position (org-element-property :begin link))
+         (line (or (get-text-property position 'berlin-git-line)
+                   (line-number-at-pos position))))
+    (when (string-match-p "[[:space:]<>]" raw)
+      (error "Percent-encode spaces and delimiters in Git citation on line %d" line))
+    (format "[%s](<%s> \"berlin-org-line=%d\")" (or description "Source") raw line)))
+
 (defun berlin-export-with-origins ()
   "Export this buffer and return local provenance for the resulting Markdown."
   (let ((original (symbol-function 'org-hugo-heading))
@@ -139,6 +157,8 @@ onto the same destination.  Remote images remain remote and are not fetched."
         (berlin-source-headings nil)
         (berlin-export-references nil)
         (org-export-use-babel nil)
+        (org-export-before-processing-functions
+         (cons #'berlin-mark-git-lines org-export-before-processing-functions))
         ;; Resolve only links left in the published tree. Org's whole-buffer
         ;; attachment hook also visits private/noexport subtrees before pruning.
         (org-export-before-parsing-functions
@@ -166,7 +186,10 @@ onto the same destination.  Remote images remain remote and are not fetched."
                        (org-element-put-property link :type "file")
                        (org-element-put-property link :path path)
                        (org-element-put-property link :raw-link (concat "file:" path))))
-                   (funcall link-translator link description info))))
+                   (if (and (string-match-p "\\`git\\(?:-embed\\)?:" berlin-source-link)
+                            (not (string-prefix-p "git://" berlin-source-link)))
+                       (berlin-git-link link description berlin-source-link)
+                     (funcall link-translator link description info)))))
               ((symbol-function 'org-hugo-heading)
                (lambda (heading contents info)
                  (let ((rendered (funcall original heading contents info))

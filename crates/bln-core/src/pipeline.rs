@@ -87,6 +87,7 @@ pub enum ArtifactKind {
     Documents,
     DataSources,
     ExternalResources,
+    Repository,
     Catalog,
     Composed,
     CssSources,
@@ -113,6 +114,10 @@ pub enum Operation {
     },
     LoadMarkdown {
         pattern: String,
+    },
+    LoadGit {
+        pattern: String,
+        config: Box<berlin_git::Config>,
     },
     LoadData {
         pattern: String,
@@ -172,6 +177,7 @@ impl Operation {
             Self::LoadLatex { .. }
             | Self::LoadOrg { .. }
             | Self::LoadMarkdown { .. }
+            | Self::LoadGit { .. }
             | Self::LoadData { .. }
             | Self::LoadCss { .. }
             | Self::LoadAssets { .. } => self.source_descriptor(),
@@ -206,6 +212,10 @@ impl Operation {
             Self::LoadMarkdown { .. } => (
                 "load markdown",
                 OperationSignature::source(ArtifactKind::MarkdownSources),
+            ),
+            Self::LoadGit { .. } => (
+                "load git",
+                OperationSignature::source(ArtifactKind::Repository),
             ),
             Self::LoadData { .. } => (
                 "load data",
@@ -336,6 +346,7 @@ impl Operation {
             Self::LoadOrg { pattern }
             | Self::LoadLatex { pattern }
             | Self::LoadMarkdown { pattern }
+            | Self::LoadGit { pattern, .. }
             | Self::LoadData { pattern }
             | Self::LoadCss { pattern }
             | Self::LoadAssets { pattern } => Some(pattern),
@@ -721,6 +732,9 @@ fn validate_output_path(
 // Validate variable arity before signature() can allocate its input vector.
 fn validate_operation_shape(node: &PipelineNode) -> Result<(), PipelineValidationError> {
     let result = match &node.operation {
+        Operation::LoadGit { config, .. } => {
+            berlin_git::validate(config).map_err(|_| "invalid Git repository configuration")
+        }
         Operation::RenderHtml { asset_mounts, .. } => validate_asset_mounts(asset_mounts),
         Operation::AssembleCatalog { parts, options } => {
             validate_catalog_shape(parts, options, &node.dependencies)
@@ -761,7 +775,9 @@ fn validate_catalog_shape(
         || parts.iter().any(|kind| {
             !matches!(
                 kind,
-                ArtifactKind::Documents | ArtifactKind::ExternalResources
+                ArtifactKind::Documents
+                    | ArtifactKind::ExternalResources
+                    | ArtifactKind::Repository
             )
         })
     {

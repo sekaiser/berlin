@@ -28,6 +28,7 @@ fn version_one() -> u32 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceOrigin {
+    Git,
     Local,
     External,
 }
@@ -41,6 +42,9 @@ impl ResourceId {
     pub fn local(value: &str) -> Result<Self> {
         format!("local:{value}").parse()
     }
+    pub fn git(value: &str) -> Result<Self> {
+        format!("git:{value}").parse()
+    }
     pub fn external(value: &str) -> Result<Self> {
         format!("external:{value}").parse()
     }
@@ -51,7 +55,9 @@ impl ResourceId {
         self.0.split_once(':').expect("validated ID").1
     }
     pub fn origin(&self) -> ResourceOrigin {
-        if self.0.starts_with("local:") {
+        if self.0.starts_with("git:") {
+            ResourceOrigin::Git
+        } else if self.0.starts_with("local:") {
             ResourceOrigin::Local
         } else {
             ResourceOrigin::External
@@ -65,16 +71,16 @@ impl FromStr for ResourceId {
             Diagnostic::new(
                 Code::InvalidIdentifier,
                 Stage::Resolution,
-                "resource ID requires local: or external: namespace and a bounded nonempty identity",
+                "resource ID requires local:, git: or external: namespace and a bounded nonempty identity",
             )
         };
         let (namespace, leaf) = value.split_once(':').ok_or_else(bad)?;
-        if !matches!(namespace, "local" | "external")
+        if !matches!(namespace, "local" | "external" | "git")
             || leaf.is_empty()
             || leaf.len() > 256
             || leaf.trim() != leaf
             || leaf.chars().any(char::is_control)
-            || (namespace == "external"
+            || (namespace != "local"
                 && !leaf
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':')))
@@ -333,6 +339,7 @@ pub enum ResourceCapability {
     HasPreview,
     HasDate,
     HasSemanticBody,
+    HasGitTree,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

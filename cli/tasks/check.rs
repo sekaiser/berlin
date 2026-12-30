@@ -202,7 +202,8 @@ fn document_branch(plan: &PipelinePlan, root: &NodeId) -> Result<HashSet<NodeId>
             .get(id)
             .context("Document preparation node is missing")?;
         match node.operation {
-            Operation::LoadMarkdown { .. }
+            Operation::LoadGit { .. }
+            | Operation::LoadMarkdown { .. }
             | Operation::LoadAssets { .. }
             | Operation::LoadData { .. }
             | Operation::ParseDocuments

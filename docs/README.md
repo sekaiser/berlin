@@ -5,6 +5,7 @@
 - [Project overview and quick start](../README.md)
 - [Local publishing projects](local-publishing.md)
 - [Unified publications and the pipeline DSL](unified-publications.md)
+- [Publish a Git repository](git-publications.md), [choose the snapshot](git-snapshots.md) and [cite code](git-references.md)
 - [Migration to unified publications](unified-publications-migration.md)
 
 ## Write and organize content

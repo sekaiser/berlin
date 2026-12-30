@@ -1,0 +1,108 @@
+/* A Git mount shares the notebook's typography, paper and reading measure. */
+.repository {
+  min-width: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  font: 1.05rem/1.6 var(--font-interface);
+}
+.repository h1 {
+  margin: 1.1em 0 .65em;
+  font: 400 clamp(2rem, 5vw, 3.25rem)/1.12 var(--font-display);
+  letter-spacing: -.035em;
+}
+.repository a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: .18em;
+}
+.repository a:hover { text-decoration-thickness: .14em; }
+.repository :focus-visible { outline: 3px solid var(--sky-ink); outline-offset: 3px; }
+.repo-nav, .repo-actions {
+  display: flex;
+  gap: .75rem 1.6rem;
+  flex-wrap: wrap;
+  align-items: baseline;
+  padding-block: 1.2rem;
+  border-bottom: 1px solid var(--rule-strong);
+}
+.repo-nav strong { font: 600 1.1rem/1.5 var(--font-label); }
+.repo-nav a { color: inherit; }
+.repo-nav code { margin-inline-start: auto; font-size: .9em; }
+.repo-nav code a, .repo-actions a { color: var(--accent); }
+.repo-actions { font-size: .95rem; padding-block: 1rem; }
+.repo-actions:empty { display: none; }
+.repo-actions code { user-select: all; }
+.repo-path { padding-top: 1.5rem; font: .9rem/1.8 var(--font-label); }
+.repo-doc { max-width: 78ch; margin: 2rem auto; }
+.repo-doc :is(h1,h2,h3,h4,h5,h6) { scroll-margin-block-start: 1rem; }
+.repo-doc :target { background: var(--ochre); }
+.repo-doc .anchor::after { content: "#"; opacity: 0; margin-inline-start: .4em; font-size: .8em; }
+.repo-doc :is(:hover, :focus) > .anchor::after, .repo-doc .anchor:focus::after { opacity: 1; }
+.repo-doc img { max-width: 100%; height: auto; }
+.repo-doc table { display: block; overflow: auto; border-collapse: collapse; }
+.repo-doc :is(th,td) { text-align: left; padding: .5rem .75rem; border-bottom: 1px solid var(--rule); }
+.repo-doc blockquote { margin-inline: 0; padding-inline-start: 1.1rem; border-inline-start: 3px solid var(--accent-rule); }
+.repo-doc pre, .repo-message { padding: .9rem 1rem; background: var(--surface-inset); }
+.repo-entries, .repo-log { list-style: none; margin: 0; padding: 0; }
+.repo-entries li, .repo-log li {
+  border-bottom: 1px solid var(--rule);
+  padding-block: .8rem;
+}
+.repo-entries li { display: flex; justify-content: space-between; gap: .5rem 1em; flex-wrap: wrap; }
+.repo-entries li > a { font: 1rem/1.6 var(--font-label); }
+.repo-entries small, .repo-log small { color: var(--muted); }
+.repo-log li > div { font-size: 1.12rem; }
+.repo-citations { border-inline-start: 3px solid var(--accent); padding: .75rem 1rem; background: var(--surface-inset); }
+.repo-citations ol { margin-block: .2rem; padding-inline-start: 1.5rem; }
+.repo-citations li + li { margin-top: .35rem; }
+.repository pre {
+  max-width: 100%;
+  overflow: auto;
+  tab-size: 4;
+  font: .9rem/1.65 var(--font-label);
+  white-space: pre;
+}
+.repository pre code { display: block; width: max-content; min-width: 100%; color: inherit; background: transparent; font: inherit; }
+.repo-code, .repo-diff { background: white; color: #23332f; padding: 1rem 0; border: 1px solid var(--rule); }
+.repo-code code > span { position: relative; display: block; padding-right: 1rem; scroll-margin-block-start: 5rem; }
+/* Darken low-contrast InspiredGitHub tokens on paper and highlighted lines. */
+.repo-code span[style*="color:#969896"], .repo-code span[style*="color:#6a737d"] { color: #596355 !important; }
+.repo-code span[style*="color:#62a35c"], .repo-code span[style*="color:#63a35c"] { color: #35702f !important; }
+.repo-code span[style*="color:#0086b3"], .repo-code span[style*="color:#4183c4"] { color: #006889 !important; }
+.repo-code span[style*="color:#ed6a43"] { color: #993d23 !important; }
+.repo-code code > span:target { background: #fff1b3; }
+.repo-code code { isolation: isolate; }
+.repo-code .repo-range:target {
+  position: absolute;
+  inset: 0 0 auto;
+  height: calc(var(--lines) * 1.65em);
+  z-index: -1;
+  background: #fbf1d4;
+  border-inline-start: 3px solid var(--accent);
+  pointer-events: none;
+  scroll-margin-block-start: 2rem;
+}
+.repo-code code > span > a {
+  display: inline-block;
+  text-align: right;
+  width: 5ch;
+  margin-right: 1.2rem;
+  padding-inline: .5rem;
+  border-inline-end: 1px solid var(--rule);
+  text-decoration: none;
+  user-select: none;
+  color: #536959;
+  box-sizing: content-box;
+}
+.repo-code code > span > a:hover { background: var(--moss); text-decoration: underline; }
+.repo-change { margin: 2rem 0 .5rem; font: 600 1rem/1.5 var(--font-label); }
+.repo-diff span { display: inline-block; min-width: 100%; padding-inline: .8rem; box-sizing: border-box; }
+.repo-diff .added { background: #e4f6e5; color: #245329; }
+.repo-diff .removed { background: #fceae8; color: #802c23; }
+.repo-diff .hunk { background: var(--sky); color: var(--sky-ink); }
+@media (max-width: 600px) {
+  .repo-nav, .repo-actions { gap: .55rem 1rem; }
+  .repo-nav code { margin-inline-start: 0; }
+  .repo-code code > span > a { margin-right: .55rem; width: 4ch; }
+  .repository pre { font-size: .8rem; }
+}

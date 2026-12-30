@@ -428,6 +428,18 @@ fn register_sites(engine: &mut Engine) {
         },
     );
     engine.register_fn(
+        "add_repository",
+        |context: NativeCallContext<'_>,
+         site: &mut ScriptSite,
+         id: ImmutableString|
+         -> ScriptResult<()> {
+            let state = state(&context)?;
+            charge_site(&state, &site.0, 1, id.len())?;
+            site_mut(site, &state)?.add_repository(id.into());
+            Ok(())
+        },
+    );
+    engine.register_fn(
         "add_document_pages",
         |context: NativeCallContext<'_>,
          site: &mut ScriptSite,

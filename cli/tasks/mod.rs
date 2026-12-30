@@ -72,6 +72,7 @@ enum RuntimeArtifact {
     TextSources(TextSources),
     Documents(std::sync::Arc<DocumentCollection>),
     ExternalResources(berlin_publication::ExternalResourceCollection),
+    Repository(std::sync::Arc<berlin_git::Snapshot>),
     StaticSources {
         source_root: PathBuf,
         snapshot: std::sync::Arc<Vec<graphics::Input>>,
@@ -103,6 +104,7 @@ impl RuntimeArtifact {
             Self::LatexSources(_) => ArtifactKind::LatexSources,
             Self::TextSources(batch) => batch.kind.plan_kind(),
             Self::Documents(_) => ArtifactKind::Documents,
+            Self::Repository(_) => ArtifactKind::Repository,
             Self::ExternalResources(_) => ArtifactKind::ExternalResources,
             Self::StaticSources { .. } => ArtifactKind::StaticAssets,
         }

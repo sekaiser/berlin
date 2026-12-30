@@ -10,6 +10,8 @@ mod components;
 mod diagnostic;
 mod evidence;
 mod excerpt;
+pub mod git;
+mod git_refs;
 mod limits;
 mod model;
 mod presets;

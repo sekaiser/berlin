@@ -40,6 +40,7 @@ fn validate_inline(
         }
         Inline::Link { content, .. } => validate_link(content, anchors, inside_link),
         Inline::DocumentLink(link) => validate_link(&link.content, anchors, inside_link),
+        Inline::Git(link) => validate_link(&link.content, anchors, inside_link),
         Inline::Image { description, .. } => validate_inlines(description, anchors, inside_link),
         _ => inline.child_inlines().map_or(Ok(()), |content| {
             validate_inlines(content, anchors, inside_link)

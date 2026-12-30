@@ -2,6 +2,7 @@
 //! orchestration; it must not discover source roots or perform deployment.
 
 mod audit;
+mod git;
 mod reading;
 mod renderer;
 pub use renderer::*;
@@ -64,6 +65,7 @@ fn resource_url(inline: &berlin_document::Inline, fragments: FragmentLinks) -> O
     use berlin_document::Inline;
     match inline {
         Inline::Image { source, .. } => Some(source),
+        Inline::Git(link) => link.resolved.as_ref().map(|target| target.path.as_str()),
         Inline::Link { destination, .. }
             if (matches!(fragments, FragmentLinks::Resolve) || !destination.starts_with('#'))
                 && !destination.starts_with("mailto:")

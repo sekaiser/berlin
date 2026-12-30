@@ -387,6 +387,7 @@ fn c11_catalog_count_and_canonical_descriptor_limits_are_exact() {
         .resources()
         .map(|e| {
             let retained = match e.handle() {
+                ResourceHandle::Repository(_) => unreachable!("fixture has no Git input"),
                 ResourceHandle::Local(_) => {
                     canonical_bytes(&e.original_url().unwrap()).unwrap().len()
                 }

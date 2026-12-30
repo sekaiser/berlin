@@ -55,7 +55,7 @@ fn collect<'a>(
     for block in blocks {
         collect_block_anchors(block, ids, prefixes)?;
         for passage in block.inline_passages() {
-            inline_links(passage, links);
+            inline_links(passage, links, ids)?;
         }
         for children in block.child_blocks() {
             collect(children, ids, prefixes, links)?;
@@ -94,19 +94,26 @@ fn collect_listing_anchors<'a>(
     }
     let count = code.value.lines().count();
     validate_highlights(code, count)?;
-    let end = references
-        .first_line
-        .checked_add(count)
-        .filter(|_| references.first_line != 0)
-        .ok_or_else(|| invalid("line numbering is zero or overflows".into()))?;
+    let lines = listing_lines(references.first_line, count)?;
     if let Some(prefix) = &references.line_anchor_prefix {
         identifier(prefix)?;
         prefixes.push(prefix);
-        for line in references.first_line..end {
+        for line in lines {
             insert(ids, &format!("{prefix}-{line}"))?;
         }
     }
     Ok(())
+}
+
+fn listing_lines(
+    first: usize,
+    count: usize,
+) -> Result<std::ops::Range<usize>, DocumentValidationError> {
+    let end = first
+        .checked_add(count)
+        .filter(|_| first != 0)
+        .ok_or_else(|| invalid("line numbering is zero or overflows".into()))?;
+    Ok(first..end)
 }
 
 fn validate_highlights(code: &CodeBlock, count: usize) -> Result<(), DocumentValidationError> {
@@ -121,23 +128,36 @@ fn validate_highlights(code: &CodeBlock, count: usize) -> Result<(), DocumentVal
     Ok(())
 }
 
-fn inline_links<'a>(inlines: &'a [Inline], links: &mut Vec<&'a str>) {
+fn inline_links<'a>(
+    inlines: &'a [Inline],
+    links: &mut Vec<&'a str>,
+    ids: &mut HashSet<String>,
+) -> Result<(), DocumentValidationError> {
     for inline in inlines {
-        match inline {
-            Inline::Link {
-                destination,
-                content,
-                ..
-            } => {
-                links.push(destination);
-                inline_links(content, links);
-            }
-            Inline::Emphasis { content }
-            | Inline::Strong { content }
-            | Inline::CrossReference { content, .. }
-            | Inline::Strikethrough { content } => inline_links(content, links),
-            Inline::Image { description, .. } => inline_links(description, links),
-            _ => {}
+        if let Inline::Link { destination, .. } = inline {
+            links.push(destination);
+        }
+        if let Inline::Git(link) = inline {
+            collect_git_anchor(link, ids)?;
+        }
+        let children = match inline {
+            Inline::Image { description, .. } => Some(description.as_slice()),
+            _ => inline.child_inlines(),
+        };
+        if let Some(children) = children {
+            inline_links(children, links, ids)?;
         }
     }
+    Ok(())
+}
+
+fn collect_git_anchor(
+    link: &crate::GitReference,
+    ids: &mut HashSet<String>,
+) -> Result<(), DocumentValidationError> {
+    if let Some(resolved) = &link.resolved {
+        identifier(&resolved.anchor.0)?;
+        insert(ids, &resolved.anchor.0)?;
+    }
+    Ok(())
 }

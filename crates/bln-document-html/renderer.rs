@@ -30,6 +30,7 @@ pub struct Renderer {
     syntax_highlighter: SyntectAdapter,
     line_highlighter: OnceLock<crate::highlight::LineHighlighter>,
     document_routes: HashMap<ContentId, String>,
+    git_mount: String,
 }
 
 impl Renderer {
@@ -47,6 +48,7 @@ impl Renderer {
             &self.syntax_highlighter,
             &self.line_highlighter,
             &self.document_routes,
+            &self.git_mount,
             &math,
         );
         session.output = Output::bounded(limit);
@@ -70,6 +72,13 @@ impl Renderer {
         self.document_routes = routes;
         self
     }
+    /// Git sources are mounted on the destination site, which can differ
+    /// from the publishing project's original document base.
+    pub fn with_git_mount(mut self, mount: &str) -> Self {
+        self.git_mount = mount.trim_end_matches('/').to_owned();
+        self
+    }
+
     /// Renders a semantic document as typed HTML.
     pub fn render(&self, document: &Document) -> Result<Html, crate::MathError> {
         let math = MathRenderings::for_document(document)?;
@@ -77,6 +86,7 @@ impl Renderer {
             &self.syntax_highlighter,
             &self.line_highlighter,
             &self.document_routes,
+            &self.git_mount,
             &math,
         )
         .render(document))
@@ -90,6 +100,7 @@ impl Default for Renderer {
             syntax_highlighter: SyntectAdapter::new(Some("InspiredGitHub")),
             line_highlighter: OnceLock::new(),
             document_routes: HashMap::new(),
+            git_mount: String::new(),
         }
     }
 }
@@ -97,6 +108,7 @@ impl Default for Renderer {
 struct RenderSession<'a> {
     math: &'a MathRenderings,
     document_routes: &'a HashMap<ContentId, String>,
+    git_mount: &'a str,
     syntax_highlighter: &'a SyntectAdapter,
     line_highlighter: &'a OnceLock<crate::highlight::LineHighlighter>,
     output: Output,
@@ -111,11 +123,13 @@ impl<'a> RenderSession<'a> {
         syntax_highlighter: &'a SyntectAdapter,
         line_highlighter: &'a OnceLock<crate::highlight::LineHighlighter>,
         document_routes: &'a HashMap<ContentId, String>,
+        git_mount: &'a str,
         math: &'a MathRenderings,
     ) -> Self {
         Self {
             math,
             document_routes,
+            git_mount,
             syntax_highlighter,
             line_highlighter,
             output: Output::default(),
@@ -518,6 +532,7 @@ impl<'a> RenderSession<'a> {
             | Inline::Strong { .. }
             | Inline::Strikethrough { .. }
             | Inline::Link { .. }
+            | Inline::Git(_)
             | Inline::DocumentLink(_) => self.render_markup_inline(inline),
             Inline::Image {
                 source,
@@ -553,6 +568,7 @@ impl<'a> RenderSession<'a> {
                 content,
             } => self.render_link(destination, title.as_deref(), content),
             Inline::DocumentLink(link) => self.render_document_link(link),
+            Inline::Git(link) => self.render_git_reference(link),
             _ => unreachable!("expected an inline with nested markup"),
         }
     }
@@ -561,6 +577,21 @@ impl<'a> RenderSession<'a> {
         self.output.push_str("<code>");
         self.output.push_str(&escape_text(value));
         self.output.push_str("</code>");
+    }
+
+    fn render_git_reference(&mut self, link: &berlin_document::GitReference) {
+        let Some(resolved) = &link.resolved else {
+            self.render_inlines(&link.content);
+            return;
+        };
+        let _ = write!(
+            self.output,
+            r#"<span id="{}" class="git-reference">"#,
+            escape_attribute(&self.context.qualify(&resolved.anchor.0))
+        );
+        let destination = format!("{}{}", self.git_mount, resolved.path);
+        self.render_link(&destination, link.title.as_deref(), &link.content);
+        self.output.push_str("</span>");
     }
 
     fn render_document_link(&mut self, link: &DocumentLink) {

@@ -36,17 +36,24 @@ impl CatalogEntry {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct RepositoryEntry {
+    pub snapshot: Arc<berlin_git::Snapshot>,
+    pub original_url: Option<Url>,
+}
+
 /// Shared source storage; external metadata never becomes a semantic Document.
 #[derive(Clone, Debug)]
 pub enum ResourceHandle {
     Local(Arc<CatalogEntry>),
     External(Arc<ExternalRecord>),
+    Repository(Arc<RepositoryEntry>),
 }
 impl ResourceHandle {
     pub fn try_local_document(&self) -> Result<&Document> {
         match self {
             Self::Local(entry) => Ok(entry.document()),
-            Self::External(_) => Err(Diagnostic::new(
+            Self::External(_) | Self::Repository(_) => Err(Diagnostic::new(
                 Code::UnsupportedChannelFeature,
                 Stage::Capability,
                 "external references do not contain excerptable semantic content",
@@ -75,6 +82,7 @@ impl ResourceEntry {
         match &self.handle {
             ResourceHandle::Local(entry) => entry.original_url.as_ref().map(Url::as_str),
             ResourceHandle::External(entry) => Some(&entry.resource.url),
+            ResourceHandle::Repository(entry) => entry.original_url.as_ref().map(Url::as_str),
         }
     }
     pub fn reference(&self) -> ResourceRef {
@@ -84,6 +92,7 @@ impl ResourceEntry {
 
 #[derive(Debug)]
 struct CatalogSnapshot {
+    citations: Vec<crate::git::Citation>,
     link_validation: std::sync::OnceLock<Result<()>>,
     entries: BTreeMap<ResourceId, ResourceEntry>,
     drafts: BTreeSet<String>,
@@ -111,7 +120,7 @@ impl PublicationCatalog {
     pub fn local_documents(&self) -> impl Iterator<Item = &Document> {
         self.resources().filter_map(|entry| match entry.handle() {
             ResourceHandle::Local(local) => Some(local.document()),
-            ResourceHandle::External(_) => None,
+            ResourceHandle::External(_) | ResourceHandle::Repository(_) => None,
         })
     }
     pub fn validate_local_links(&self) -> Result<()> {
@@ -176,13 +185,66 @@ impl PublicationCatalog {
         options: PublicationOptions,
         mappings: BTreeMap<String, Url>,
     ) -> Result<Self> {
+        Self::with_sources(Vec::new(), batches, external, options, mappings)
+    }
+
+    pub fn with_sources(
+        repositories: Vec<Arc<berlin_git::Snapshot>>,
+        batches: Vec<Arc<DocumentCollection>>,
+        external: ExternalResourceCollection,
+        options: PublicationOptions,
+        mappings: BTreeMap<String, Url>,
+    ) -> Result<Self> {
         options.limits.validate()?;
         options.resource_limits.validate()?;
-        check_catalog_source_count(&batches, &external, &options.resource_limits)?;
-        let capture = CatalogCapture::from_sources(options, batches, &external, &mappings)?;
+        check_catalog_source_count(
+            &batches,
+            &external,
+            repositories.len(),
+            &options.resource_limits,
+        )?;
+        let sources = repository_index(repositories)?;
+        let (mut capture, citations) =
+            Self::capture_with_git(&sources, batches, &external, options, &mappings)?;
+        for repo in sources.into_values() {
+            capture.add_repository(repo)?;
+        }
+        let mut snapshot = capture.finish(external.duplicate_targets().to_vec())?;
+        snapshot.citations = citations;
         Ok(Self {
-            snapshot: Arc::new(capture.finish(external.duplicate_targets().to_vec())?),
+            snapshot: Arc::new(snapshot),
         })
+    }
+
+    fn capture_with_git(
+        sources: &BTreeMap<String, Arc<berlin_git::Snapshot>>,
+        mut batches: Vec<Arc<DocumentCollection>>,
+        external: &ExternalResourceCollection,
+        options: PublicationOptions,
+        mappings: &BTreeMap<String, Url>,
+    ) -> Result<(CatalogCapture, Vec<crate::git::Citation>)> {
+        let citations = crate::git_refs::resolve(&mut batches, sources, &options.limits)?;
+        if !citations.is_empty() {
+            crate::encoded_size(&citations, options.limits.property_bytes)?;
+        }
+        let capture = CatalogCapture::from_sources(options, batches, external, mappings)?;
+        Ok((capture, citations))
+    }
+
+    pub fn citations(&self) -> &[crate::git::Citation] {
+        &self.snapshot.citations
+    }
+
+    pub fn repository(&self, id: &str) -> Result<&berlin_git::Snapshot> {
+        let entry = self.get(&ResourceId::git(id)?)?;
+        let ResourceHandle::Repository(repo) = entry.handle() else {
+            return Err(Diagnostic::new(
+                Code::InvalidSource,
+                Stage::Resolution,
+                "expected a Git snapshot",
+            ));
+        };
+        Ok(&repo.snapshot)
     }
 
     pub fn limits(&self) -> &PublicationLimits {
@@ -350,6 +412,22 @@ impl PublicationCatalog {
         }
         Ok(entry)
     }
+}
+
+fn repository_index(
+    repositories: Vec<Arc<berlin_git::Snapshot>>,
+) -> Result<BTreeMap<String, Arc<berlin_git::Snapshot>>> {
+    let mut sources = BTreeMap::new();
+    for repo in repositories {
+        if sources.insert(repo.config.id.clone(), repo).is_some() {
+            return Err(Diagnostic::new(
+                Code::DuplicateResource,
+                Stage::Resolution,
+                "duplicate Git repository ID",
+            ));
+        }
+    }
+    Ok(sources)
 }
 
 struct CatalogCapture {
@@ -547,6 +625,78 @@ impl CatalogCapture {
         Ok(())
     }
 
+    fn add_repository(&mut self, repo: Arc<berlin_git::Snapshot>) -> Result<()> {
+        let id = ResourceId::git(&repo.config.id)?;
+        let original_url = self.repository_url(&repo)?;
+        let evidence = crate::git::Evidence::from_snapshot(&repo)?;
+        let revision = evidence.digest()?;
+        let descriptor = Self::git_descriptor(&id, &repo, revision.clone())?;
+        let source = ResourceSource {
+            namespace: "git".into(),
+            logical_name: format!("repositories/{}", repo.config.id),
+            sha256: revision,
+            record: 1,
+        };
+        charge_descriptor(
+            &descriptor,
+            &source,
+            &self.options,
+            &mut self.descriptor_bytes,
+        )?;
+        self.charge(&evidence)?;
+        self.add_local_input(source.input())?;
+        self.entries.insert(
+            id,
+            ResourceEntry {
+                descriptor,
+                source,
+                handle: ResourceHandle::Repository(Arc::new(RepositoryEntry {
+                    snapshot: repo,
+                    original_url,
+                })),
+            },
+        );
+        Ok(())
+    }
+
+    fn repository_url(&mut self, repo: &berlin_git::Snapshot) -> Result<Option<Url>> {
+        let home = crate::git::route(repo, &crate::git::Page::Home);
+        crate::validate_site_route(&home)?;
+        let Some(base) = &self.base else {
+            return Ok(None);
+        };
+        let url = base
+            .join(&home)
+            .map_err(|e| Diagnostic::new(Code::UnsafeUrl, Stage::Resolution, e.to_string()))?;
+        check_original_url_budget(&url, self.options.resource_limits.url_bytes)?;
+        self.charge(url.as_str())?;
+        Ok(Some(url))
+    }
+
+    fn git_descriptor(
+        id: &ResourceId,
+        repo: &berlin_git::Snapshot,
+        revision: String,
+    ) -> Result<ResourceDescriptor> {
+        Ok(ResourceDescriptor {
+            schema_version: 1,
+            id: id.clone(),
+            origin: ResourceOrigin::Git,
+            kind: "repository".parse()?,
+            title: repo.config.id.clone(),
+            description: None,
+            authors: vec![],
+            topics: vec![],
+            published: None,
+            added: None,
+            capabilities: BTreeSet::from([
+                ResourceCapability::Linkable,
+                ResourceCapability::HasGitTree,
+            ]),
+            revision,
+        })
+    }
+
     fn add_external(&mut self, record: &ExternalRecord) -> Result<()> {
         let resource = &record.resource;
         resource
@@ -612,6 +762,7 @@ impl CatalogCapture {
                 .collect::<BTreeMap<_, _>>(),
         )?;
         Ok(CatalogSnapshot {
+            citations: Vec::new(),
             link_validation: std::sync::OnceLock::new(),
             entries: self.entries,
             drafts: self.drafts,
@@ -675,11 +826,12 @@ fn duplicate_local_source() -> Diagnostic {
 fn check_catalog_source_count(
     batches: &[Arc<DocumentCollection>],
     external: &ExternalResourceCollection,
+    repositories: usize,
     limits: &ResourceLimits,
 ) -> Result<()> {
     let count = batches
         .iter()
-        .try_fold(0usize, |total, batch| total.checked_add(batch.len()))
+        .try_fold(repositories, |total, batch| total.checked_add(batch.len()))
         .unwrap_or(usize::MAX);
     if external.len() > limits.catalog_items
         || count > limits.catalog_items.saturating_sub(external.len())

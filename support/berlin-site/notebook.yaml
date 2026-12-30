@@ -1,0 +1,6 @@
+# The notebook and the repository share an origin but have different site roots.
+schema_version: 1
+resources:
+  - {id: notebook, kind: website, title: Engineering notebook, url: 'https://sekaiser.github.io/'}
+  - {id: search, kind: website, title: Notebook search, url: 'https://sekaiser.github.io/search.html'}
+  - {id: feed, kind: website, title: Notebook feed, url: 'https://sekaiser.github.io/rss.xml'}

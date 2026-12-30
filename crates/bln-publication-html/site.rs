@@ -1,6 +1,8 @@
 //! HTML projection for explicit site intentions. Source documents remain borrowed.
 use super::*;
+use crate::git as browser;
 use berlin_document::{Block, Document, plain_text};
+use berlin_publication::git::{self, Page};
 
 #[path = "rss.rs"]
 mod rss;
@@ -37,6 +39,10 @@ pub struct SiteManifest {
     pub output: Option<OutputEvidence>,
     pub composition_fingerprint: String,
     pub render_input_fingerprint: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<git::Evidence>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<git::Citation>,
     pub routes: Vec<String>,
     pub pages: BTreeMap<String, PublicationManifest>,
     pub render_inputs: BTreeMap<String, String>,
@@ -70,7 +76,12 @@ impl PublicationHtmlRenderer {
         input.render_feed(&mut output)?;
         for (route, intention) in assembly.routes() {
             let bytes = input.render_route(self, route, intention, &mut output)?;
-            output.install(route, bytes, assembly.catalog().limits())?;
+            let limits = assembly.catalog().limits();
+            if matches!(intention, SiteRoute::Repository { .. }) {
+                output.install_repository(route, bytes, limits)?;
+            } else {
+                output.install(route, bytes, limits)?;
+            }
         }
         output.finish(self, &input)
     }
@@ -102,6 +113,7 @@ struct SiteRenderInput<'a> {
     local_urls: BTreeMap<ResourceId, String>,
     semantic: SemanticRenderer,
     backlinks: BTreeMap<ResourceId, Vec<Backlink>>,
+    source_links: BTreeMap<String, Vec<browser::Backlink>>,
 }
 
 impl<'a> SiteRenderInput<'a> {
@@ -120,16 +132,18 @@ impl<'a> SiteRenderInput<'a> {
         let catalog = assembly.catalog();
         validate_options(catalog, options)?;
         let local_urls = site_urls(assembly, &mount)?;
-        let semantic =
-            SemanticRenderer::default().with_document_routes(semantic_routes(catalog, &local_urls));
+        let semantic = SemanticRenderer::default()
+            .with_git_mount(mount.as_str())
+            .with_document_routes(semantic_routes(catalog, &local_urls));
         let backlinks = collect_backlinks(assembly, &mount)?;
         Ok(Self {
             assembly,
             registry,
             site,
             options,
-            mount,
+            mount: mount.clone(),
             local_urls,
+            source_links: source_links(assembly, &mount)?,
             semantic,
             backlinks,
         })
@@ -161,6 +175,9 @@ impl<'a> SiteRenderInput<'a> {
     ) -> Result<Vec<u8>> {
         let mut context = base_context(self.assembly, self.site, self.options, route, &self.mount);
         match intention {
+            SiteRoute::Repository { source, page } => {
+                self.render_repository(renderer, route, source, page, context)
+            }
             SiteRoute::Composed { assembly: page, .. } => {
                 self.render_composed(renderer, route, page, &context, output)
             }
@@ -181,6 +198,43 @@ impl<'a> SiteRenderInput<'a> {
             }
             SiteRoute::SearchClient => Ok(include_bytes!("../../support/web/search.js").to_vec()),
         }
+    }
+
+    fn render_repository(
+        &self,
+        renderer: &PublicationHtmlRenderer,
+        route: &str,
+        source: &ResourceRef,
+        page: &Page,
+        mut context: Context,
+    ) -> Result<Vec<u8>> {
+        let catalog = self.assembly.catalog();
+        let repo = catalog.repository(source.id.leaf())?;
+        if page == &Page::Archive {
+            return repo
+                .archive
+                .clone()
+                .ok_or_else(|| failure(Code::InvalidSource, "snapshot archive unavailable"));
+        }
+        let links = self.source_links.get(route).map_or(&[][..], Vec::as_slice);
+        let body = browser::render(repo, page, &self.mount, links)?;
+        if page == &Page::Style {
+            return Ok(body.into_bytes());
+        }
+        let stylesheet = self
+            .mount
+            .join(&git::route(repo, &Page::Style))
+            .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
+        context.insert("repository_css", stylesheet.as_str());
+        context.insert("title", &repository_title(page, &repo.config.id));
+        renderer
+            .owned_page(
+                "publications/repository.tera",
+                Some(body),
+                context,
+                catalog.limits(),
+            )
+            .map(String::into_bytes)
     }
 
     fn render_composed(
@@ -326,6 +380,7 @@ impl<'a> SiteRenderInput<'a> {
 struct SiteRenderOutput {
     files: BTreeMap<String, Vec<u8>>,
     total_bytes: usize,
+    repository_bytes: usize,
     stylesheets: BTreeSet<String>,
     pages: BTreeMap<String, PublicationManifest>,
 }
@@ -335,6 +390,7 @@ impl SiteRenderOutput {
         Self {
             files: BTreeMap::new(),
             total_bytes: 0,
+            repository_bytes: 0,
             stylesheets: BTreeSet::from([
                 "vendor.css".into(),
                 "notebook.css".into(),
@@ -343,6 +399,28 @@ impl SiteRenderOutput {
             ]),
             pages: BTreeMap::new(),
         }
+    }
+
+    // A Git site has many independent source pages. Bound their combined
+    // output separately, preserving the existing budget for all other pages.
+    fn install_repository(
+        &mut self,
+        route: &str,
+        bytes: Vec<u8>,
+        limits: &PublicationLimits,
+    ) -> Result<()> {
+        let aggregate = limits.output_bytes.saturating_mul(8);
+        if bytes.len() > limits.output_bytes
+            || bytes.len() > aggregate.saturating_sub(self.repository_bytes)
+        {
+            return Err(failure(
+                Code::ResourceLimit,
+                format!("Git output budget exceeded at {route}"),
+            ));
+        }
+        self.repository_bytes += bytes.len();
+        self.files.insert(route.into(), bytes);
+        Ok(())
     }
 
     fn install(&mut self, route: &str, bytes: Vec<u8>, limits: &PublicationLimits) -> Result<()> {
@@ -395,6 +473,10 @@ impl SiteRenderOutput {
             output: None,
             composition_fingerprint: assembly.composition_fingerprint().into(),
             render_input_fingerprint,
+            repositories: mounted(assembly)
+                .map(git::Evidence::from_snapshot)
+                .collect::<Result<_>>()?,
+            citations: published_citations(assembly).cloned().collect(),
             routes: self.files.keys().cloned().collect(),
             pages: self.pages,
             render_inputs: renderer.input_digests.clone(),
@@ -439,6 +521,64 @@ fn validate_options(catalog: &PublicationCatalog, options: &SiteHtmlOptions) -> 
     Ok(())
 }
 
+fn mounted(assembly: &SiteAssembly) -> impl Iterator<Item = &berlin_git::Snapshot> {
+    assembly
+        .spec()
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SiteEntrySpec::Repository { id } => assembly.catalog().repository(id).ok(),
+            _ => None,
+        })
+}
+
+fn published_citations(assembly: &SiteAssembly) -> impl Iterator<Item = &git::Citation> {
+    assembly.catalog().citations().iter().filter(|c| {
+        ResourceId::local(&c.document).is_ok_and(|id| assembly.document_routes().contains_key(&id))
+    })
+}
+
+fn source_links(
+    assembly: &SiteAssembly,
+    mount: &url::Url,
+) -> Result<BTreeMap<String, Vec<browser::Backlink>>> {
+    let mut links = BTreeMap::<String, Vec<browser::Backlink>>::new();
+    for citation in published_citations(assembly) {
+        let id = ResourceId::local(&citation.document)?;
+        let mut url = mount
+            .join(&assembly.document_routes()[&id])
+            .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
+        url.set_fragment(Some(&citation.anchor));
+        let repo = assembly.catalog().repository(&citation.repository)?;
+        let file = git::file_route(repo, &citation.commit, &citation.path);
+        let commit = git::route(repo, &Page::Commit(citation.commit.clone()));
+        let title = &assembly.catalog().get(&id)?.descriptor().title;
+        for key in [file, commit] {
+            links.entry(key).or_default().push(browser::Backlink {
+                path: citation.path.clone(),
+                title: title.clone(),
+                url: url.to_string(),
+                first: citation.first,
+                last: citation.last,
+            });
+        }
+    }
+    Ok(links)
+}
+
+fn repository_title(page: &Page, name: &str) -> String {
+    let label = match page {
+        Page::File { path, .. } | Page::Doc(path) => path,
+        Page::Tree(path) if !path.is_empty() => path,
+        Page::Tree(_) => "Files",
+        Page::History => "History",
+        Page::Releases => "Releases",
+        Page::Commit(id) => id,
+        _ => return name.to_owned(),
+    };
+    format!("{label} | {name}")
+}
+
 fn site_urls(assembly: &SiteAssembly, mount: &url::Url) -> Result<BTreeMap<ResourceId, String>> {
     let mut local_urls = BTreeMap::new();
     for (id, route) in assembly.document_routes() {
@@ -449,6 +589,12 @@ fn site_urls(assembly: &SiteAssembly, mount: &url::Url) -> Result<BTreeMap<Resou
                 .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?
                 .to_string(),
         );
+    }
+    for repo in mounted(assembly) {
+        let url = mount
+            .join(&git::route(repo, &Page::Home))
+            .map_err(|e| failure(Code::UnsafeUrl, e.to_string()))?;
+        local_urls.insert(ResourceId::git(&repo.config.id)?, url.to_string());
     }
     Ok(local_urls)
 }
@@ -680,6 +826,20 @@ fn base_context(
             _ => None,
         })
         .collect::<Vec<_>>();
+    for repo in mounted(assembly) {
+        let target = git::route(repo, &Page::Home);
+        if target != "index.html" {
+            navigation.push(json!({"path":format!("/{target}"),"title":repo.config.id}));
+        } else {
+            c.insert("repository_home", &repo.config.id);
+            for (id, path) in assembly.document_routes().iter().take(4) {
+                if let Ok(entry) = assembly.catalog().get(id) {
+                    navigation
+                        .push(json!({"path":format!("/{path}"),"title":entry.descriptor().title}));
+                }
+            }
+        }
+    }
     if assembly.routes().contains_key("search.html") {
         navigation.push(json!({"path":"/search.html","title":"Search"}));
     }
@@ -727,13 +887,77 @@ fn validate_discussion_theme(theme: &str) -> Result<()> {
     Ok(())
 }
 fn search_index(assembly: &SiteAssembly, resources: &[ResourceRef]) -> Result<String> {
-    let documents = resources
-        .iter()
-        .map(|reference| search_document(assembly, reference))
-        .collect::<Result<Vec<_>>>()?;
+    let mut documents = vec![];
+    for reference in resources {
+        if reference.id.origin() != ResourceOrigin::Git {
+            documents.push(search_document(assembly, reference)?);
+            continue;
+        }
+        if let Some(repo) = mounted(assembly).find(|repo| repo.config.id == reference.id.leaf()) {
+            add_repository_search(&mut documents, repo, assembly.catalog().limits())?;
+        }
+    }
     let tag_paths = search_tag_paths(assembly, resources)?;
     serde_json::to_string(&json!({"schema_version":1,"documents":documents,"tag_paths":tag_paths}))
         .map_err(|e| failure(Code::InvalidProperty, e.to_string()))
+}
+
+fn add_repository_search(
+    documents: &mut Vec<Value>,
+    repo: &berlin_git::Snapshot,
+    limits: &PublicationLimits,
+) -> Result<()> {
+    let mut append = |title: &str, route: String, text: &str| {
+        documents.push(
+            json!({"title":title,"kind":"repository","tags":[],"path":route,
+            "sections":[{"heading":"","fragment":null,"text":text}]}),
+        );
+    };
+    append(&repo.config.id, git::route(repo, &Page::Home), &repo.commit);
+    for (path, file) in &repo.files {
+        let (target, text) = index_target(repo, path, file);
+        append(path, target, &text);
+    }
+    encoded_size(documents, limits.output_bytes)?;
+    Ok(())
+}
+
+fn index_target(
+    repo: &berlin_git::Snapshot,
+    path: &str,
+    file: &berlin_git::File,
+) -> (String, String) {
+    if git::is_doc(path, file)
+        && let berlin_git::Content::Text(text) = &file.content
+    {
+        let excerpt = documentation_excerpt(text);
+        return (git::route(repo, &Page::Doc(path.into())), excerpt);
+    }
+    (
+        git::file_route(repo, &repo.commit, path),
+        repo.config.id.clone(),
+    )
+}
+
+// Only visible prose belongs in search. Avoid indexing destinations, raw
+// HTML, metadata and fenced source examples as ordinary documentation.
+fn documentation_excerpt(markdown: &str) -> String {
+    use comrak::{Arena, Options, nodes::NodeValue, parse_document};
+    const LIMIT: usize = 4096;
+    let arena = Arena::new();
+    let root = parse_document(&arena, markdown, &Options::default());
+    let mut result = String::new();
+    for node in root.descendants() {
+        if let NodeValue::Text(text) = &node.data().value {
+            let end = text.floor_char_boundary(LIMIT - result.len());
+            result.push_str(&text[..end]);
+            if result.len() >= LIMIT - 3 {
+                break;
+            }
+            result.push(' ');
+        }
+    }
+    result
 }
 
 fn search_document(assembly: &SiteAssembly, reference: &ResourceRef) -> Result<Value> {
@@ -827,4 +1051,45 @@ fn search_tag_paths(
         }
     }
     Ok(tag_paths)
+}
+
+#[cfg(test)]
+mod git_limits {
+    use super::*;
+    #[test]
+    fn markdown_search_uses_prose_only_and_bounds_utf8() {
+        let excerpt = documentation_excerpt(
+            "[Guide](hidden)\n\n<script>raw</script>\n\n```rust\nfn example() {}\n```",
+        );
+        assert_eq!(excerpt.trim(), "Guide");
+        let text = documentation_excerpt(&"ä".repeat(3000));
+        assert_eq!(text.len(), 4096);
+    }
+    #[test]
+    fn repository_output_has_a_separate_bounded_pool_and_keeps_each_file_limit() {
+        let limits = PublicationLimits {
+            output_bytes: 4,
+            ..Default::default()
+        };
+        let mut output = SiteRenderOutput::new();
+        output
+            .install("article.html", vec![42; 4], &limits)
+            .unwrap();
+        assert!(output.install("extra.html", vec![42], &limits).is_err());
+        assert!(
+            output
+                .install_repository("large", vec![0; 5], &limits)
+                .is_err()
+        );
+        for i in 0..8 {
+            output
+                .install_repository(&format!("page-{i}"), vec![0; 4], &limits)
+                .unwrap();
+        }
+        let error = output
+            .install_repository("overflow", vec![0], &limits)
+            .unwrap_err();
+        assert_eq!(error.code, Code::ResourceLimit);
+        assert_eq!(output.files.len(), 9);
+    }
 }

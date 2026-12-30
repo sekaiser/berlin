@@ -11,6 +11,8 @@ description = "Channel-neutral publication composition and source resolution"
 path = "lib.rs"
 
 [dependencies]
+percent-encoding.workspace = true
+berlin_git.workspace = true
 berlin_publication_macros = { path = "../bln-publication-macros" }
 berlin_document.workspace = true
 berlin_content.workspace = true

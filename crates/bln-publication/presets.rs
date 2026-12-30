@@ -13,12 +13,14 @@ use std::sync::Arc;
 )]
 pub enum StandardComposition {
     Notebook(Box<NotebookConfig>),
+    Repository(String),
     ArticleDraft(Box<ArticleDraftConfig>),
 }
 impl StandardComposition {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Notebook(_) => "notebook",
+            Self::Repository(_) => "repository_site",
             Self::ArticleDraft(_) => "article_draft",
         }
     }
@@ -28,17 +30,29 @@ impl StandardComposition {
         registry: &ComponentRegistry,
     ) -> Result<ComposedArtifact> {
         encoded_size(self, catalog.limits().property_bytes)?;
-        match self {
-            Self::Notebook(config) => Ok(ComposedArtifact::Site(Arc::new(SiteAssembly::resolve(
-                &config.compose(&catalog)?,
-                catalog,
-                registry,
-            )?))),
-            Self::ArticleDraft(config) => Ok(ComposedArtifact::Single(Arc::new(
-                PublicationAssembly::resolve(&config.compose(&catalog)?, catalog, registry)?,
-            ))),
-        }
+        let site = match self {
+            Self::Repository(id) => repository_site(id),
+            Self::Notebook(config) => config.compose(&catalog)?,
+            Self::ArticleDraft(config) => {
+                let spec = config.compose(&catalog)?;
+                let publication = PublicationAssembly::resolve(&spec, catalog, registry)?;
+                return Ok(ComposedArtifact::Single(Arc::new(publication)));
+            }
+        };
+        let assembly = SiteAssembly::resolve(&site, catalog, registry)?;
+        Ok(ComposedArtifact::Site(Arc::new(assembly)))
     }
+}
+
+fn repository_site(id: &str) -> SiteSpec {
+    let mut site = SiteSpec::new(PublicationId(id.into()), id);
+    site.add_repository(id.into());
+    site.add_document_pages(site.source_scope.clone(), "notes");
+    site.add_search(ResourceQuery {
+        origins_any: Some(vec![ResourceOrigin::Local, ResourceOrigin::Git]),
+        ..Default::default()
+    });
+    site
 }
 
 /// Defaults cover a notebook's ordinary routes. Optional pages hold short
@@ -57,6 +71,8 @@ pub struct NotebookConfig {
     pub notes_route: String,
     pub reading_route: String,
     pub pages: Vec<NotebookPage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +107,7 @@ impl Default for NotebookConfig {
             notes_route: "notes.html".into(),
             reading_route: "feed.html".into(),
             pages: vec![],
+            repositories: vec![],
         }
     }
 }
@@ -167,6 +184,9 @@ impl NotebookConfig {
         let mut result = SiteSpec::new(PublicationId(self.id.clone()), self.title.clone());
         sources.record(&mut result, catalog.limits())?;
         self.add_pages(&mut result, &sources, &guides)?;
+        for id in &self.repositories {
+            result.add_repository(id.clone());
+        }
         result.add_document_pages(sources.authored.query().clone(), &self.document_prefix);
         result.add_tag_pages(sources.all.query().clone());
         result.add_search(sources.all.query().clone());
@@ -309,7 +329,12 @@ impl NotebookConfig {
         }
         home.push(
             RelatedWork {
-                sources: sources.all.iter().map(ResourceEntry::reference).collect(),
+                sources: sources
+                    .all
+                    .iter()
+                    .filter(|entry| entry.descriptor().origin != ResourceOrigin::Git)
+                    .map(ResourceEntry::reference)
+                    .collect(),
                 title: Some("Follow a thread".into()),
             }
             .into_call(),

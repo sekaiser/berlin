@@ -1,6 +1,6 @@
 # Unified publications
 
-Berlin loads local documents and authored references into one immutable catalog.
+Berlin loads local documents, Git repositories and authored references into one immutable catalog.
 A composer selects resources, adds editorial structure, and returns either one
 publication or an explicit set of site pages. HTML and text consume that same
 composition. Builds do not fetch referenced resources or publish remotely.
@@ -100,6 +100,13 @@ access are unavailable.
 accepts prepared semantic JSON. `compile_papers(...)` directly supplies a typed
 document batch. Multiple batches can enter one catalog without first merging
 their bodies into another document model.
+
+[`load_git(path, settings)`](git-publications.md) supplies a repository with
+a stable `git:<id>` identity, an independent revision and the `has_git_tree`
+capability. Use `repository_site(id)` for a standalone site or
+`notebook(#{repositories: ["compiler"]})` for a mount. Only local documents
+contribute to the article scope. External resources of kind `repository`
+remain metadata-only.
 
 ## Select and compose
 
@@ -209,6 +216,7 @@ Fn("chosen"))`. Return `site(id, metadata)` and add the entries needed:
 
 - `add_page(key, route, publication)` for a composed page.
 - `add_document_pages(selection, prefix)` for complete local articles and papers.
+- `add_repository(id)` for a Git source at its configured prefix.
 - `add_tag_pages(selection)` for mixed-resource tag collections.
 - `add_search(selection)` for semantic text and external public metadata.
 - `add_redirects(selection)` for explicit previous-slug redirects.

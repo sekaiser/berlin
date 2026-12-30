@@ -180,6 +180,7 @@ artifact!(MarkdownSources);
 artifact!(Documents);
 artifact!(DataSources);
 artifact!(ExternalResources);
+artifact!(Repository);
 artifact!(Catalog);
 artifact!(Composed);
 artifact!(CssSources);
@@ -305,6 +306,26 @@ pub(super) fn register_operations(engine: &mut Engine) {
     engine.register_fn("compose", compose);
     engine
         .register_type_with_name::<berlin_publication::StandardComposition>("StandardComposition");
+    engine.register_fn("repository_site", |id: ImmutableString| {
+        berlin_publication::StandardComposition::Repository(id.into())
+    });
+    let git_budget = budget.clone();
+    engine.register_fn(
+        "load_git",
+        move |pattern: ImmutableString,
+              settings: rhai::Map|
+              -> Result<Repository, Box<rhai::EvalAltResult>> {
+            preflight_preset(&settings)?;
+            let config: berlin_git::Config = rhai::serde::from_dynamic(&Dynamic::from(settings))?;
+            berlin_git::validate(&config).map_err(|e| e.to_string())?;
+            let op = Operation::LoadGit {
+                pattern: pattern.into(),
+                config: Box::new(config),
+            };
+            Ok(Repository(Fragment::source("git", op, git_budget.clone())?))
+        },
+    );
+    engine.register_fn("named", Repository::named);
     engine.register_fn("notebook", || {
         berlin_publication::StandardComposition::Notebook(Default::default())
     });
@@ -537,6 +558,8 @@ fn catalog_input(
     use berlin_core::ArtifactKind;
     if part.is::<Documents>() {
         Ok((part.cast::<Documents>().0, ArtifactKind::Documents))
+    } else if part.is::<Repository>() {
+        Ok((part.cast::<Repository>().0, ArtifactKind::Repository))
     } else if part.is::<ExternalResources>() {
         Ok((
             part.cast::<ExternalResources>().0,

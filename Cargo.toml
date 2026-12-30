@@ -9,6 +9,7 @@ license-file = "LICENSE"
 repository = "https://github.com/sekaiser/berlin"
 
 [workspace.dependencies]
+berlin_git = { path = "./crates/bln-git", version = "0.0.0" }
 berlin_publication = { path = "./crates/bln-publication", version = "0.0.0" }
 berlin_publication_macros = { path = "./crates/bln-publication-macros", version = "0.0.0" }
 berlin_publication_html = { path = "./crates/bln-publication-html", version = "0.0.0" }

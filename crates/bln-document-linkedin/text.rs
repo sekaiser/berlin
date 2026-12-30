@@ -170,6 +170,7 @@ fn render_inline(text: &mut String, inline: &Inline) {
             ..
         } => render_link(text, destination, content),
         Inline::DocumentLink(link) => text.push_str(&render_inlines(&link.content)),
+        Inline::Git(link) => text.push_str(&render_inlines(&link.content)),
         Inline::Image {
             source,
             description,
